@@ -4,7 +4,8 @@
  *
  * Class names: fp-sidebar (root, provided by index.html), fp-sb-head, fp-brand, fp-sb-new, fp-sb-search,
  * fp-doclist, fp-doc, fp-doc-active, fp-doc-open, fp-doc-title, fp-doc-time, fp-doc-snippet, fp-doc-more,
- * fp-doc-rename, fp-menu, fp-menu-item, fp-trash, fp-sb-foot, fp-icon-btn, fp-status, fp-status-dot.
+ * fp-doc-rename, fp-menu, fp-menu-item, fp-trash, fp-trash-list, fp-doc-trashed, fp-doc-forever, fp-trash-foot,
+ * fp-trash-empty, fp-sb-foot, fp-icon-btn, fp-status, fp-status-dot.
  */
 import type { SyncStatus } from "../sync/client";
 import type { SyncStatusSource } from "../app-context";
@@ -50,9 +51,15 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   const listNav = h("nav", { class: "fp-sb-list", "aria-label": "Documents" }, list);
   const empty = h("p", { class: "fp-sb-empty", hidden: true });
 
-  const trashList = h("ul", { class: "fp-doclist fp-trash-list", role: "list" });
+  const trashList = h("ul", { class: "fp-doclist fp-trash-list", role: "list", "aria-label": "Trash" });
   const trashSummary = h("summary", { text: "Trash" });
-  const trash = h("details", { class: "fp-trash" }, trashSummary, trashList);
+  const emptyTrashBtn = h("button", { type: "button", class: "fp-btn fp-btn-small fp-btn-danger fp-trash-empty", text: "Empty trash" });
+  emptyTrashBtn.addEventListener("click", () => {
+    void shell.emptyTrash().then((done) => {
+      if (done) newBtn.focus(); // the trash section is gone now
+    });
+  });
+  const trash = h("details", { class: "fp-trash" }, trashSummary, trashList, h("div", { class: "fp-trash-foot" }, emptyTrashBtn));
 
   const importBtn = h("button", { type: "button", class: "fp-btn fp-sb-import" }, svgIcon(ICON.upload, 16), "Import .md");
   importBtn.addEventListener("click", () => void shell.importMarkdown());
@@ -202,8 +209,26 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   }
 
   function trashItem(doc: DocMeta): HTMLLIElement {
-    const restore = h("button", { type: "button", class: "fp-btn fp-btn-small", text: "Restore", "aria-label": `Restore ${doc.title}` });
+    const title = doc.title || "Untitled";
+    const restore = h("button", { type: "button", class: "fp-btn fp-btn-small", text: "Restore", "aria-label": `Restore ${title}`, "data-fk": "restore" });
     restore.addEventListener("click", () => shell.restoreDoc(doc.id));
+    const forever = h(
+      "button",
+      { type: "button", class: "fp-doc-forever", "aria-label": `Delete ${title} forever`, title: "Delete forever", "data-fk": "forever" },
+      svgIcon(ICON.trash, 16),
+    );
+    forever.addEventListener("click", () => {
+      // Keep keyboard focus in the trash list: move it to a neighbour once this item is gone.
+      const li = forever.closest("li");
+      const neighbour = (li?.nextElementSibling ?? li?.previousElementSibling) as HTMLElement | null;
+      const nextId = neighbour?.dataset.id;
+      void shell.purgeDoc(doc.id).then((done) => {
+        if (!done) return;
+        render();
+        const target = nextId ? trashList.querySelector<HTMLElement>(`li[data-id="${CSS.escape(nextId)}"] .fp-doc-forever`) : null;
+        (target ?? (trash.hidden ? newBtn : trashSummary)).focus();
+      });
+    });
     return h(
       "li",
       { class: "fp-doc fp-doc-trashed", "data-id": doc.id },
@@ -214,6 +239,7 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
         h("span", { class: "fp-doc-time", text: `Deleted ${relativeTime(doc.deletedAt ?? doc.updatedAt)}` }),
       ),
       restore,
+      forever,
     );
   }
 
@@ -221,7 +247,11 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   function swapList(target: HTMLElement, items: HTMLElement[]) {
     const active = document.activeElement as HTMLElement | null;
     const focusId = active && target.contains(active) ? active.closest<HTMLElement>("li")?.dataset.id : undefined;
-    const focusCls = active?.classList.contains("fp-doc-more") ? ".fp-doc-more" : ".fp-doc-open";
+    const focusCls = active?.dataset.fk
+      ? `[data-fk="${active.dataset.fk}"]`
+      : active?.classList.contains("fp-doc-more")
+        ? ".fp-doc-more"
+        : ".fp-doc-open";
     target.replaceChildren(...items);
     if (focusId) target.querySelector<HTMLElement>(`li[data-id="${CSS.escape(focusId)}"] ${focusCls}`)?.focus();
   }
@@ -235,6 +265,8 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
 
     trash.hidden = deleted.length === 0 || !!q;
     trashSummary.textContent = `Trash (${deleted.length})`;
+    trashSummary.setAttribute("aria-label", `Trash, ${deleted.length === 1 ? "1 document" : `${deleted.length} documents`}`);
+    emptyTrashBtn.setAttribute("aria-label", `Empty trash (${deleted.length === 1 ? "1 document" : `${deleted.length} documents`})`);
     swapList(trashList, deleted.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)).map(trashItem));
 
     if (!q) {

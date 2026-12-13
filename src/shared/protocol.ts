@@ -19,6 +19,15 @@ export type ClientMsg =
    * upToSeq must be a seq the client has already applied for that doc.
    */
   | { t: "compact"; docId: string; upToSeq: number; payload: string }
+  /**
+   * Permanently delete every stored row of docId (the doc was purged from the vault: "Delete forever" / "Empty
+   * trash"). Authenticated sockets only; "catalog" can't be purged. Idempotent (no rows → still `purged`). The server
+   * does not broadcast it: other devices learn about the purge from the catalog update deleting the doc's key.
+   * seq numbers are never reused, and headSeq never decreases because of a purge.
+   * A device that is still offline with edits to a purged doc may push them later; such rows are orphans (no catalog
+   * entry, invisible to users). A device that knows the doc was purged answers updates for it with another purge.
+   */
+  | { t: "purge"; docId: string }
   | { t: "ping" };
 
 export type ServerMsg =
@@ -29,7 +38,10 @@ export type ServerMsg =
   | { t: "pull_done"; headSeq: number }
   | { t: "ack"; clientMsgId: string; seq: number; docRows: number }
   | { t: "compacted"; docId: string; upToSeq: number; docRows: number }
-  | { t: "error"; message: string; clientMsgId?: string }
+  /** Reply to `purge`: removedRows rows were deleted (0 if there were none). */
+  | { t: "purged"; docId: string; removedRows: number }
+  /** Errors for a `purge` carry `op: "purge"` and its docId; errors for a `push` carry its clientMsgId. */
+  | { t: "error"; message: string; clientMsgId?: string; op?: "purge"; docId?: string }
   | { t: "pong" };
 
 /** WebSocket endpoint: GET /api/sync/:vaultId (Upgrade: websocket). */

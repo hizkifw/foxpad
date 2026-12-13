@@ -122,6 +122,12 @@ kbd {
 .fp-loading,
 .fp-empty { max-width: 700px; margin: 18vh auto 0; padding: 0 32px; text-align: center; color: var(--fp-muted); }
 .fp-empty-text { margin: 0 0 16px; }
+/* First-run "Already use Foxpad on another device? Link it" (see ui/link-hint.ts): one quiet line, no banner. */
+.fp-linkdev-hint { max-width: 700px; margin: 0 auto; padding: 14px 32px 0; font-size: 13px; color: var(--fp-muted); text-align: right; }
+.fp-linkdev-hint[hidden] { display: none; }
+.fp-linkdev-hint:not([hidden]) ~ .fp-page { padding-top: 28px; }
+.fp-linkdev-hint-btn { font: inherit; color: var(--fp-accent); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+@media (max-width: 759px) { .fp-linkdev-hint { padding: 10px 16px 0; text-align: left; } }
 
 /* ---------- Top bar & toolbar ---------- */
 .fp-topbar {
@@ -310,8 +316,24 @@ kbd {
 }
 .fp-trash summary:hover { background: var(--fp-hover); }
 .fp-trash-list { margin-top: 4px; }
-.fp-doc-trashed .fp-doc-open { cursor: default; opacity: 0.8; }
-.fp-doc-trashed .fp-btn { margin-right: 4px; }
+.fp-doc-trashed .fp-doc-open { cursor: default; opacity: 0.8; grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
+.fp-doc-trashed .fp-btn { flex: none; margin-right: 2px; }
+.fp-doc-forever {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 2px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fp-muted);
+  cursor: pointer;
+}
+.fp-doc-forever:hover { color: var(--fp-danger); background: color-mix(in srgb, var(--fp-danger) 10%, transparent); }
+.fp-trash-foot { display: flex; justify-content: flex-end; padding: 6px 4px 2px; }
 .fp-sb-foot {
   display: flex;
   gap: 8px;

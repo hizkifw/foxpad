@@ -50,6 +50,13 @@ const AUTH_HASH_KEY = "auth_hash";
 /** meta keys holding running storage totals (kept in step with `updates` inside the same transaction). */
 const USAGE_BYTES_KEY = "usage_bytes";
 const USAGE_ROWS_KEY = "usage_rows";
+/**
+ * Highest seq ever assigned, recorded when a purge deletes rows. `headSeq` is max(MAX(seq), this): a purge that
+ * removes the newest rows must not make the head go backwards (clients would take that for a storage reset).
+ */
+const SEQ_FLOOR_KEY = "seq_floor";
+/** Doc id of the vault catalog; never purgeable. */
+const CATALOG_DOC_ID = "catalog";
 
 /** WebSocket close codes used by the server. */
 export const CLOSE_AUTH_FAILED = 4001;
@@ -205,6 +212,9 @@ export class VaultSyncDO extends DurableObject<Env> {
           return;
         case "compact":
           this.handleCompact(ws, msg);
+          return;
+        case "purge":
+          this.handlePurge(ws, msg);
           return;
         default:
           this.send(ws, { t: "error", message: "unknown message type" });
@@ -411,6 +421,37 @@ export class VaultSyncDO extends DurableObject<Env> {
     this.send(ws, { t: "compacted", docId, upToSeq: result, docRows: this.countDocRows(docId) });
   }
 
+  /** Deletes every row of a purged doc and gives its storage back to the quota. */
+  private handlePurge(ws: WebSocket, msg: Extract<ClientMsg, { t: "purge" }>) {
+    const { docId } = msg;
+    if (!isValidDocId(docId)) {
+      this.send(ws, { t: "error", message: "invalid docId", op: "purge" });
+      return;
+    }
+    if (docId === CATALOG_DOC_ID) {
+      this.send(ws, { t: "error", message: "cannot purge catalog", op: "purge", docId });
+      return;
+    }
+    const removedRows = this.ctx.storage.transactionSync(() => {
+      const removed = this.sql
+        .exec<{ n: number; b: number }>(
+          `SELECT COUNT(*) AS n, COALESCE(SUM(length(payload)), 0) AS b FROM updates WHERE doc_id = ?`,
+          docId,
+        )
+        .one();
+      if (removed.n === 0) return 0;
+      this.sql.exec(
+        `INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        SEQ_FLOOR_KEY,
+        String(this.headSeq()),
+      );
+      this.sql.exec(`DELETE FROM updates WHERE doc_id = ?`, docId);
+      this.saveUsage({ bytes: this.usage.bytes - removed.b, rows: this.usage.rows - removed.n });
+      return removed.n;
+    });
+    this.send(ws, { t: "purged", docId, removedRows });
+  }
+
   /* ---------------- helpers ---------------- */
 
   /** Running storage totals; initialised once from the table for vaults created before tracking existed. */
@@ -457,7 +498,9 @@ export class VaultSyncDO extends DurableObject<Env> {
   }
 
   private headSeq(): number {
-    return this.sql.exec<{ s: number | null }>(`SELECT MAX(seq) AS s FROM updates`).one().s ?? 0;
+    const max = this.sql.exec<{ s: number | null }>(`SELECT MAX(seq) AS s FROM updates`).one().s ?? 0;
+    const floor = this.sql.exec<{ value: string }>(`SELECT value FROM meta WHERE key = ?`, SEQ_FLOOR_KEY).toArray()[0];
+    return Math.max(max, floor ? Number(floor.value) : 0);
   }
 
   private countDocRows(docId: string): number {

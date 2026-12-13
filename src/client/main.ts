@@ -25,12 +25,13 @@ import { Vault } from "./storage/vault";
 import { SyncClient } from "./sync/client";
 import type { SyncStatus, SyncStatusSource } from "./app-context";
 import { syncEnabledOf, type MetaRecord } from "./storage/idb";
-import type { TabLink, VaultWire } from "./storage/vault";
+import type { DocMeta, TabLink, VaultWire } from "./storage/vault";
 import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type VaultChange } from "./tabs";
-import { choiceDialog } from "./ui/dialog";
+import { choiceDialog, confirmDialog } from "./ui/dialog";
 import { createPalette, registerCommand } from "./ui/palette";
 import { DocTextCache, MOD, createToaster, isMac, type Shell } from "./ui/shell";
 import { createSidebar, createSyncStatus } from "./ui/sidebar";
+import { installLinkHint } from "./ui/link-hint";
 import { WELCOME_MD, WELCOME_TITLE, isUntouchedWelcome } from "./welcome";
 
 const UNTITLED = "Untitled";
@@ -396,6 +397,8 @@ async function boot(
 
   let current: { id: string; ydoc: Y.Doc; editor: EditorHandle } | null = null;
   let openChain: Promise<void> = Promise.resolve();
+  /** Set once the initial document is open; catalog changes before that are handled at the end of boot. */
+  let booted = false;
   /** Titles we derived automatically (in memory): while meta.title equals this, keep deriving. */
   const autoTitles = new Map<string, string>();
   const texts = new DocTextCache(vault, (id) => id === current?.id);
@@ -587,6 +590,58 @@ async function boot(
     }
   }
 
+  const trashedDocs = () => vault.listDocs({ includeDeleted: true }).filter((d) => d.deletedAt !== null);
+  const quoted = (title: string) => `“${title || UNTITLED}”`;
+
+  /**
+   * Permanent deletion (confirmed by the caller). Published docs are unpublished first: after the purge the manage
+   * token is gone, so this is the last chance. If that fails (offline, server error) the doc is purged anyway and a
+   * toast says its public link may still be live. Docs restored in the meantime (e.g. on another device) are kept.
+   */
+  async function purgeDocs(ids: string[]): Promise<DocMeta[]> {
+    const metas = ids.map((id) => vault.getMeta(id)).filter((m): m is DocMeta => !!m && m.deletedAt !== null);
+    const published = metas.filter((m) => m.publishedSlug);
+    const stillLive: string[] = [];
+    if (published.length) {
+      try {
+        const { unpublishDoc } = await import("./io/publish");
+        const results = await Promise.allSettled(published.map((m) => unpublishDoc(shell, m.id)));
+        results.forEach((r, i) => {
+          if (r.status === "rejected") {
+            console.warn("[foxpad] unpublish before purge failed", r.reason);
+            stillLive.push(published[i].title);
+          }
+        });
+      } catch (err) {
+        console.warn("[foxpad] couldn't load publishing", err);
+        stillLive.push(...published.map((m) => m.title));
+      }
+    }
+    if (stopped) return [];
+    const purged = metas.filter((m) => vault.getMeta(m.id)?.deletedAt != null);
+    for (const m of purged) await vault.purgeDoc(m.id);
+    if (stillLive.length) {
+      const which = stillLive.length === 1 ? quoted(stillLive[0]) : `${stillLive.length} published documents`;
+      toast(`Couldn't unpublish ${which} before deleting. Its public link may still be live.`, { timeout: 12_000 });
+    }
+    return purged;
+  }
+
+  // A purged doc (here, in another tab or on another device) disappears at once: close it without saving.
+  vault.onDocPurged((id) => {
+    autoTitles.delete(id);
+    if (current?.id !== id) return;
+    clearTimeout(titleTimer);
+    titleDirty = false;
+    const { editor } = current;
+    current = null;
+    editor.destroy();
+    editorMount.replaceChildren();
+    refs.delete(id);
+    toolbar.update();
+    if (booted) openFallback();
+  });
+
   const onLoadError = (err: unknown) => {
     console.error(err);
     toast("Couldn't load that panel. Check your connection and try again.");
@@ -695,6 +750,37 @@ async function boot(
         }
       })();
     },
+    async purgeDoc(id) {
+      const meta = vault.getMeta(id);
+      if (!meta || meta.deletedAt === null) return false;
+      const ok = await confirmDialog({
+        title: "Delete forever?",
+        message:
+          `Permanently delete ${quoted(meta.title)}? This removes it from all your linked devices and can't be undone.` +
+          (meta.publishedSlug ? " It will be unpublished too." : ""),
+        confirmLabel: "Delete forever",
+        danger: true,
+      });
+      if (!ok) return false;
+      const done = await purgeDocs([id]);
+      if (done.length) toast(`Deleted ${quoted(meta.title)} forever.`);
+      return done.length > 0;
+    },
+    async emptyTrash() {
+      const ids = trashedDocs().map((d) => d.id);
+      if (!ids.length) return false;
+      const what = ids.length === 1 ? "1 document" : `${ids.length} documents`;
+      const ok = await confirmDialog({
+        title: "Empty trash?",
+        message: `Permanently delete ${what}? This removes ${ids.length === 1 ? "it" : "them"} from all your linked devices and can't be undone.`,
+        confirmLabel: "Empty trash",
+        danger: true,
+      });
+      if (!ok) return false;
+      const done = await purgeDocs(ids);
+      if (done.length) toast(done.length === 1 ? "Deleted 1 document forever." : `Deleted ${done.length} documents forever.`);
+      return done.length > 0;
+    },
     restoreDoc(id) {
       vault.restoreDoc(id);
       toast(`Restored “${vault.getMeta(id)?.title ?? UNTITLED}”.`, { action: { label: "Open", run: () => void openDoc(id, true) } });
@@ -732,10 +818,13 @@ async function boot(
   registerCommand({ id: "publish", title: "Publish current document…", keywords: "share link", when: hasDoc, run: () => shell.openPublish(current!.id) });
   registerCommand({ id: "rename", title: "Rename current document", keywords: "title", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
   registerCommand({ id: "delete", title: "Move current document to trash", keywords: "delete remove", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
+  registerCommand({ id: "empty-trash", title: "Empty trash…", keywords: "delete forever permanently purge", when: () => trashedDocs().length > 0, run: () => void shell.emptyTrash() });
   registerCommand({ id: "settings", title: "Settings", keywords: "preferences sync device link font theme", run: () => shell.openSettings() });
+  /** "Link this device…": pairing started from inside the app (an installed iPhone app can't open device links). */
+  const openLinkChooser = () => void loadSettings().then((m) => m.openLinkChooser(shell), onLoadError);
+  registerCommand({ id: "link-device", title: "Link this device…", keywords: "pair sync scan qr code paste device link phone", run: openLinkChooser });
 
   /* ---------- catalog changes (local + remote) ---------- */
-  let booted = false;
   vault.onCatalogChange(() => {
     if (!booted) return;
     if (current) {
@@ -782,15 +871,8 @@ async function boot(
   installMarkdownDrop(document.body, (files) => void shell.importMarkdown(files));
 
   /* ---------- device link ---------- */
-  if (pairHash) {
-    const res = await (await loadSettings()).askPairing({ vault, vaultKey, db }, pairHash);
-    if (typeof res === "object") {
-      showEmpty("Linking this device…");
-      await changeVault(res); // reloads every tab on success
-    } else if (res === "cancelled") {
-      toast("Device link cancelled. This device keeps its own documents.");
-    }
-  }
+  // Same confirmation flow as Settings → Sync → Scan QR code / Paste link (settings.ts linkDevice).
+  if (pairHash) await (await loadSettings()).linkDevice(shell, pairHash, () => showEmpty("Linking this device…"));
 
   /* ---------- initial document ---------- */
   document.getElementById("fp-loading")?.remove();
@@ -812,6 +894,7 @@ async function boot(
   // Catalog changes that arrived from sync while booting are handled now.
   booted = true;
   if (!current && vault.listDocs().length) openFallback();
+  installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openLinkChooser });
 }
 
 start().catch((err) => {

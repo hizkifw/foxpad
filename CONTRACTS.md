@@ -164,3 +164,32 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
   Status `"local"` (relayed to followers as usual) means sync is off; `#fp-status[data-sync]` carries the exact status.
 - A local-only device that never synced drops its (redundant) outbox at leader boot; the first sync full-pushes anyway.
 - Pairing only keeps `previousVaultKey` (switch back) if the current vault ever reached the relay.
+
+## Permanent delete (trash: “Delete forever”, “Empty trash”)
+
+- Protocol: `ClientMsg {t:"purge", docId}` → DO deletes every row of docId in one transaction, gives bytes/rows back
+  to the quota and replies `ServerMsg {t:"purged", docId, removedRows}` (idempotent; authed only; not broadcast).
+  `"catalog"` / invalid ids → `error{op:"purge", docId?, message}`. `headSeq` never decreases (meta `seq_floor`).
+- `Vault.purgeDoc(id)` (any role) deletes the doc's catalog key. Every tab/device reacts to an observed catalog key
+  deletion (Y.Map action `"delete"`, never to a merely missing key): drops the doc from memory, fires
+  `onDocPurged(cb(id, local))` (shell closes the editor); leader/solo also writes `meta.purgedDocs` (capped,
+  `PURGED_DOCS_CAP`), `meta.pendingPurges` (purges made on this device) and deletes stored state + outbox records.
+  `isPurged(id)`, `purgeSettled(id)`. Updates for purged ids are ignored; leftover state is swept at startup.
+- `FoxpadDB.updateMeta(fn)` — atomic read-modify-write (used for the purge lists).
+- `SyncClient` sends `meta.pendingPurges` right after `auth_ok` (before the pull) and local purges live; removes the
+  id on `purged`. Pushes for purged docs are dropped; relay rows for a purged doc are not applied and are answered with
+  another purge (an offline device's late edits to a purged doc are orphan rows until then: known limitation).
+- Shell: `purgeDoc(id)` / `emptyTrash()` confirm (danger, Cancel focused), unpublish published docs first (best
+  effort: on failure the doc is still purged and a toast says the public link may still be live), then purge.
+  Palette: “Empty trash…”.
+
+## Linking from inside the app (installed iPhone PWAs can't open links)
+
+- `settings.ts`: `linkDevice(app, hash, onLinking?)` is the single confirmation flow (askPairing → `changeVault` in the
+  leader → every tab reloads), used by the boot-time `#pair=` link, Paste link and Scan QR code. Own key ⇒
+  "This device is already linked to that vault". `openLinkChooser(app)` (palette "Link this device…", first-run hint).
+- `ui/pairing-input.ts`: `parsePairingInput(text)` — full device link from any origin, `#pair=…`, or the raw key.
+- Lazy chunks, loaded on first use only: `ui/link-device.ts` (chooser, Paste link), `ui/qr-scan.ts` (camera; native
+  `BarcodeDetector` or `qr/decode.js`, itself a separate chunk). All are precached by the SW. No worker/wasm/blob:.
+- `ui/link-hint.ts`: `#fp-link-hint` shown only while sync is off, never synced, and the vault is empty or holds only
+  the untouched Welcome doc.

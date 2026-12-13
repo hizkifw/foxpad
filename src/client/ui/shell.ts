@@ -25,6 +25,10 @@ export interface Shell extends AppContext {
   renameDoc(id: string, title: string): void;
   deleteDoc(id: string): void;
   restoreDoc(id: string): void;
+  /** "Delete forever" for a trashed doc: confirms, unpublishes (best effort), purges. Resolves true if purged. */
+  purgeDoc(id: string): Promise<boolean>;
+  /** Confirms, then permanently deletes every trashed doc. Resolves true if the trash was emptied. */
+  emptyTrash(): Promise<boolean>;
   toggleSidebar(force?: boolean): void;
   toggleTheme(): void;
   openSettings(): void;

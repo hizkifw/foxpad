@@ -22,7 +22,20 @@ export interface MetaRecord {
    * a device link). Undefined on records written before this flag existed: see `syncEnabledOf`.
    */
   syncEnabled?: boolean;
+  /**
+   * Docs purged on this device (or by a tab of it) whose relay rows haven't been confirmed deleted yet: the sync
+   * client sends `purge` for each on its next connection and removes the id on `purged`.
+   */
+  pendingPurges?: string[];
+  /**
+   * Recently purged doc ids (any device; capped at PURGED_DOCS_CAP, oldest dropped). Remote updates for these are
+   * ignored (and answered with another purge); leftover local state for them is swept at startup.
+   */
+  purgedDocs?: string[];
 }
+
+/** Max entries kept in MetaRecord.purgedDocs. */
+export const PURGED_DOCS_CAP = 500;
 
 /**
  * Effective sync switch. Records from before `syncEnabled` existed count as enabled if the device has synced before
@@ -139,6 +152,24 @@ export class FoxpadDB {
     const store = tx.objectStore("meta");
     const cur = ((await req(store.get(META_KEY))) as MetaRecord | undefined) ?? { lastSeenSeq: 0 };
     const next: MetaRecord = { ...cur, ...patch };
+    for (const k of Object.keys(next) as (keyof MetaRecord)[]) {
+      if (next[k] === undefined) delete next[k];
+    }
+    if (typeof next.lastSeenSeq !== "number") next.lastSeenSeq = 0;
+    store.put(next, META_KEY);
+    await txDone(tx);
+    return next;
+  }
+
+  /**
+   * Atomic read-modify-write: `fn` gets the current record and returns a patch (same rules as setMeta), all in one
+   * transaction, so concurrent list updates (pendingPurges, purgedDocs) don't lose each other's entries.
+   */
+  async updateMeta(fn: (cur: MetaRecord) => Partial<MetaRecord>): Promise<MetaRecord> {
+    const tx = this.tx("meta", "readwrite");
+    const store = tx.objectStore("meta");
+    const cur = ((await req(store.get(META_KEY))) as MetaRecord | undefined) ?? { lastSeenSeq: 0 };
+    const next: MetaRecord = { ...cur, ...fn({ ...cur, lastSeenSeq: cur.lastSeenSeq ?? 0 }) };
     for (const k of Object.keys(next) as (keyof MetaRecord)[]) {
       if (next[k] === undefined) delete next[k];
     }

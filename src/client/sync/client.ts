@@ -33,6 +33,12 @@
  *
  * Coalescing: pending outbox records of the same doc are merged with Y.mergeUpdates into one push; the clientMsgId
  * maps to the list of outbox ids, which are deleted on ack.
+ *
+ * Purges: when a doc is purged on this device (Vault.onDocPurged, local) the client sends `purge{docId}` if a session
+ * is authenticated; ids pending in meta.pendingPurges (written by the Vault, so they survive sync being off or the
+ * device being offline) are sent right after auth_ok, before the pull, and removed from meta on `purged`. Pushes for
+ * purged docs are dropped (treated as acked), and relay rows for a purged doc (pushed by a device that was offline
+ * when it was purged) are not applied but answered with another purge.
  */
 import * as Y from "yjs";
 import { COMPACT_THRESHOLD, type ClientMsg, type ServerMsg } from "../../shared/protocol";
@@ -124,6 +130,10 @@ interface Session {
   docRows: Map<string, number>;
   /** Highest seq applied (or acked) per doc in this session. */
   docMaxSeq: Map<string, number>;
+  /** Purges sent and not yet answered. */
+  purging: Set<string>;
+  /** meta.pendingPurges at connect time (sent after auth_ok). */
+  pendingPurges: string[];
   tokens: number;
   tokensAt: number;
 }
@@ -169,6 +179,7 @@ export class SyncClient {
   /** Docs with skipped relay rows: never compacted by this device (see header). */
   private tainted = new Set<string>();
   private unsubVaultError: (() => void) | null = null;
+  private unsubPurge: (() => void) | null = null;
 
   constructor(opts: SyncClientOptions) {
     this.vault = opts.vault;
@@ -205,6 +216,10 @@ export class SyncClient {
     this.unsubVaultError = this.vault.onError((kind) => {
       if (kind === "outbox") this.onOutboxLost();
     });
+    this.unsubPurge = this.vault.onDocPurged((docId, local) => {
+      const s = this.session;
+      if (local && s && s.phase !== "open") this.sendPurge(s, docId);
+    });
     if (hasWindow()) {
       window.addEventListener("online", this.onOnline);
       window.addEventListener("offline", this.onOffline);
@@ -223,6 +238,8 @@ export class SyncClient {
     this.unsubLocal = null;
     this.unsubVaultError?.();
     this.unsubVaultError = null;
+    this.unsubPurge?.();
+    this.unsubPurge = null;
     if (hasWindow()) {
       window.removeEventListener("online", this.onOnline);
       window.removeEventListener("offline", this.onOffline);
@@ -255,7 +272,7 @@ export class SyncClient {
       return this.attempts === 0 ? "connecting" : "offline";
     }
     if (s.phase === "catchup" || !s.fullPushDone) return "syncing";
-    if (this.localDirty || s.unsent || s.sentIds.size > 0 || s.inflight.size > 0 || s.failedIds.size > 0) {
+    if (this.localDirty || s.unsent || s.sentIds.size > 0 || s.inflight.size > 0 || s.failedIds.size > 0 || s.purging.size > 0) {
       return "syncing";
     }
     return "synced";
@@ -339,10 +356,12 @@ export class SyncClient {
     const runId = this.runId;
     let afterSeq: number;
     let syncedOnce: boolean;
+    let pendingPurges: string[];
     try {
       const meta = await this.vault.db.getMeta();
       afterSeq = Math.max(meta.lastSeenSeq || 0, this.committedSeq);
       syncedOnce = !!meta.syncedOnce;
+      pendingPurges = meta.pendingPurges ?? [];
       for (const id of meta.taintedDocs ?? []) this.tainted.add(id);
     } catch (e) {
       logError(e);
@@ -394,6 +413,8 @@ export class SyncClient {
       compactOrder: [],
       docRows: new Map(),
       docMaxSeq: new Map(),
+      purging: new Set(),
+      pendingPurges,
       tokens: RATE_BURST,
       tokensAt: now,
     };
@@ -519,6 +540,8 @@ export class SyncClient {
     plaintext: Uint8Array,
     ids: number[],
   ): Promise<{ acked: Promise<boolean> }> {
+    // Never re-upload a purged doc; its outbox records are being deleted anyway.
+    if (this.vault.isPurged(docId)) return { acked: Promise.resolve(true) };
     const env = await encryptUpdate(this.keys, docId, plaintext);
     if (env.byteLength > MAX_PAYLOAD_BYTES) {
       console.error(`[foxpad/sync] update for ${docId} too large to sync (${env.byteLength} bytes)`);
@@ -528,6 +551,7 @@ export class SyncClient {
     await this.slot(s);
     await this.takeToken(s);
     if (s.dead) return { acked: Promise.resolve(false) };
+    if (this.vault.isPurged(docId)) return { acked: Promise.resolve(true) }; // purged while encrypting
     const clientMsgId = `${s.id}.${++s.msgCounter}`;
     const acked = new Promise<boolean>((resolve) => {
       s.inflight.set(clientMsgId, { docId, ids, settle: resolve });
@@ -576,6 +600,8 @@ export class SyncClient {
         this.authAttempts = 0;
         s.authHead = msg.headSeq;
         s.phase = "catchup";
+        // Before the pull, so the relay doesn't stream rows it's about to delete.
+        for (const docId of s.pendingPurges) this.sendPurge(s, docId);
         this.send(s, { t: "pull", afterSeq: s.afterSeq });
         this.updateStatus();
         return;
@@ -598,6 +624,9 @@ export class SyncClient {
         removeFirst(s.compactOrder, msg.docId);
         s.docRows.set(msg.docId, msg.docRows);
         return;
+      case "purged":
+        await this.handlePurged(s, msg.docId);
+        return;
       case "error":
         this.handleError(s, msg);
         return;
@@ -608,7 +637,10 @@ export class SyncClient {
     const r = await dec;
     if (s.dead) return;
     const invalid = !r.ok ? r.error : invalidUpdate(r.bytes);
-    if (invalid !== null) {
+    if (this.vault.isPurged(msg.docId)) {
+      // A row of a doc purged earlier (pushed late by a device that was offline): don't apply it, delete it again.
+      this.sendPurge(s, msg.docId);
+    } else if (invalid !== null) {
       console.error(`[foxpad/sync] skipping undecryptable/invalid update seq=${msg.seq} doc=${msg.docId}`, invalid);
       // Persist the taint before lastSeenSeq can move past this row.
       await this.taint(msg.docId);
@@ -636,6 +668,37 @@ export class SyncClient {
     s.docMaxSeq.set(msg.docId, Math.max(s.docMaxSeq.get(msg.docId) ?? 0, msg.seq));
     if (s.phase === "live" || msg.seq <= s.authHead) this.commit(msg.seq);
     this.maybeCompact(s, msg.docId);
+  }
+
+  /* ---------------- purges ---------------- */
+
+  /** Asks the relay to delete every row of docId (at most one request in flight per doc and session). */
+  private sendPurge(s: Session, docId: string): void {
+    if (s.dead || s.purging.has(docId)) return;
+    s.purging.add(docId);
+    if (!this.send(s, { t: "purge", docId })) s.purging.delete(docId);
+    this.updateStatus();
+  }
+
+  private async handlePurged(s: Session, docId: string): Promise<void> {
+    s.purging.delete(docId);
+    s.docRows.delete(docId);
+    this.updateStatus();
+    await this.vault.purgeSettled(docId); // the Vault adds the id to pendingPurges; remove it only after that
+    await this.forgetPendingPurge(docId);
+  }
+
+  private async forgetPendingPurge(docId: string): Promise<void> {
+    try {
+      await this.vault.db.updateMeta((cur) => {
+        const list = cur.pendingPurges ?? [];
+        if (!list.includes(docId)) return {};
+        const rest = list.filter((x) => x !== docId);
+        return { pendingPurges: rest.length ? rest : undefined };
+      });
+    } catch (e) {
+      logError(e); // sent again on the next connection; purging is idempotent
+    }
   }
 
   private async handlePullDone(s: Session, headSeq: number): Promise<void> {
@@ -696,6 +759,16 @@ export class SyncClient {
   }
 
   private handleError(s: Session, msg: Extract<ServerMsg, { t: "error" }>): void {
+    if (msg.op === "purge") {
+      console.error(`[foxpad/sync] purge of ${msg.docId ?? "?"} rejected: ${msg.message}`);
+      if (msg.docId) {
+        s.purging.delete(msg.docId);
+        // Retrying a rejected purge can't succeed (invalid id / the catalog).
+        void this.forgetPendingPurge(msg.docId);
+      }
+      this.updateStatus();
+      return;
+    }
     if (msg.clientMsgId) {
       const f = s.inflight.get(msg.clientMsgId);
       if (!f) return;
@@ -911,7 +984,7 @@ export class SyncClient {
     if (s.dead || s.phase !== "live") return;
     if ((s.docRows.get(docId) ?? 0) <= COMPACT_THRESHOLD || s.compacting.has(docId)) return;
     // This device skipped a row of this doc: a snapshot from here would make the relay delete it.
-    if (this.tainted.has(docId)) return;
+    if (this.tainted.has(docId) || this.vault.isPurged(docId)) return;
     // Every row of docId with seq <= upToSeq has been applied (live mode, in-order processing), and the encoded state
     // below is taken after that, so the snapshot covers everything it replaces.
     const upToSeq = s.docMaxSeq.get(docId);

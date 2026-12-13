@@ -1,0 +1,28 @@
+/* Camera QR scanner dialog (ui/qr-scan.ts, loaded on demand). */
+.fp-scan-dialog {
+  width: min(30rem, calc(100vw - 2rem));
+}
+.fp-scan-frame {
+  position: relative;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+  aspect-ratio: 4 / 3;
+}
+.fp-scan-frame[hidden] {
+  display: none;
+}
+.fp-scan-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.fp-scan-target {
+  position: absolute;
+  inset: 15% 22%;
+  border: 2px solid rgb(255 255 255 / 0.85);
+  border-radius: 10px;
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.25);
+  pointer-events: none;
+}

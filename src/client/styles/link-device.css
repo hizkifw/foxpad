@@ -1,0 +1,13 @@
+/* Link this device: chooser and Paste link dialogs (ui/link-device.ts, loaded on demand). */
+.fp-linkdev-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+}
+.fp-linkdev-steps {
+  padding-left: 1.3rem;
+}
+.fp-linkdev-steps li {
+  margin: 0.3rem 0;
+}
+.fp-row-end {
+  justify-content: flex-end;
+}

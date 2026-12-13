@@ -377,6 +377,98 @@ describe("sync: validation", () => {
 });
 
 // The test config (tests/fixtures/wrangler.test.jsonc) lowers the limits: 6 MiB / 400 rows, 2 s auth timeout.
+describe("sync: purge", () => {
+  it("deletes every row of the doc, frees quota, keeps headSeq and other docs; idempotent", async () => {
+    const vault = newVaultId();
+    const token = newToken();
+    const { c } = await connectAuthed(vault, token);
+    const keep = crypto.randomUUID();
+    const gone = crypto.randomUUID();
+    const big = 2 * 1024 * 1024 - 200;
+    // Fill most of the 6 MiB test quota with the doc that will be purged.
+    for (let i = 0; i < 2; i++) {
+      const id = await c.push(gone, envelope(big));
+      await c.next("ack", (m) => m.clientMsgId === id);
+    }
+    let id = await c.push(keep, envelope(100));
+    await c.next("ack", (m) => m.clientMsgId === id);
+    id = await c.push(gone, envelope(500));
+    const last = (await c.next("ack", (m) => m.clientMsgId === id)).seq;
+    // Over quota now for another big push.
+    id = await c.push(keep, envelope(big + 100));
+    expect(await c.next("error", (m) => m.clientMsgId === id)).toMatchObject({ message: "quota_exceeded" });
+
+    c.send({ t: "purge", docId: gone });
+    expect(await c.next("purged")).toEqual({ t: "purged", docId: gone, removedRows: 3 });
+    const { updates, headSeq } = await c.pull(0);
+    expect(updates.map((u) => u.docId)).toEqual([keep]);
+    expect(headSeq).toBe(last); // the purged newest row doesn't move the head back
+    // The freed bytes are usable again.
+    id = await c.push(keep, envelope(big));
+    expect((await c.next("ack", (m) => m.clientMsgId === id)).seq).toBe(last + 1);
+    // Idempotent.
+    c.send({ t: "purge", docId: gone });
+    expect(await c.next("purged")).toEqual({ t: "purged", docId: gone, removedRows: 0 });
+    // A reconnecting client sees the same head.
+    const { c: c2, headSeq: head2 } = await connectAuthed(vault, token);
+    expect(head2).toBe(last + 1);
+    c.close();
+    c2.close();
+  });
+
+  it("frees rows from the row quota and never broadcasts", async () => {
+    const vault = newVaultId();
+    const token = newToken();
+    const { c } = await connectAuthed(vault, token);
+    const { c: other } = await connectAuthed(vault, token);
+    const gone = crypto.randomUUID();
+    const ids: string[] = [];
+    for (let i = 0; i < TEST_QUOTA_ROWS; i++) ids.push(await c.push(gone, envelope(40)));
+    await c.next("ack", (m) => m.clientMsgId === ids[ids.length - 1]);
+    let id = await c.push("catalog", envelope(40));
+    expect(await c.next("error", (m) => m.clientMsgId === id)).toMatchObject({ message: "quota_exceeded" });
+    await sleep(100);
+    other.msgs.length = 0;
+    c.send({ t: "purge", docId: gone });
+    expect(await c.next("purged")).toMatchObject({ docId: gone, removedRows: TEST_QUOTA_ROWS });
+    id = await c.push("catalog", envelope(40));
+    await c.next("ack", (m) => m.clientMsgId === id);
+    await other.next("update", (m) => m.docId === "catalog");
+    expect(other.msgs.filter((m) => m.t === "purged")).toEqual([]);
+    c.close();
+    other.close();
+  });
+
+  it("rejects purging the catalog and invalid doc ids", async () => {
+    const { c } = await connectAuthed(newVaultId(), newToken());
+    const id = await c.push("catalog", envelope(64));
+    await c.next("ack", (m) => m.clientMsgId === id);
+    c.send({ t: "purge", docId: "catalog" });
+    expect(await c.next("error")).toEqual({ t: "error", message: "cannot purge catalog", op: "purge", docId: "catalog" });
+    c.send({ t: "purge", docId: "../x" });
+    expect(await c.next("error")).toMatchObject({ message: "invalid docId", op: "purge" });
+    const { updates } = await c.pull(0);
+    expect(updates.map((u) => u.docId)).toEqual(["catalog"]);
+    c.close();
+  });
+
+  it("rejects an unauthenticated purge (auth_err + 4001) and deletes nothing", async () => {
+    const vault = newVaultId();
+    const token = newToken();
+    const { c } = await connectAuthed(vault, token);
+    const doc = crypto.randomUUID();
+    const id = await c.push(doc, envelope(64));
+    await c.next("ack", (m) => m.clientMsgId === id);
+    const anon = await connect(vault);
+    anon.send({ t: "purge", docId: doc });
+    expect(await anon.next("auth_err")).toMatchObject({ reason: "not authenticated" });
+    expect((await anon.waitClose())?.code).toBe(4001);
+    const { updates } = await c.pull(0);
+    expect(updates.map((u) => u.docId)).toEqual([doc]);
+    c.close();
+  });
+});
+
 const TEST_QUOTA_BYTES = 6 * 1024 * 1024;
 const TEST_QUOTA_ROWS = 400;
 

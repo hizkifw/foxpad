@@ -302,6 +302,118 @@ describe("Vault", () => {
     expect(v2.listDocs().map((d) => d.id)).toEqual([keep]);
   });
 
+  it("purgeDoc records the purge in meta (pendingPurges + purgedDocs) and fires onDocPurged", async () => {
+    const db = await freshDb();
+    const v = await openVault(db);
+    const id = await v.createDoc({ title: "gone" });
+    const ydoc = await v.openDoc(id);
+    appendParagraph(ydoc, "content");
+    const seen: [string, boolean][] = [];
+    v.onDocPurged((docId, local) => seen.push([docId, local]));
+    await v.purgeDoc(id);
+    expect(seen).toEqual([[id, true]]);
+    expect(v.isPurged(id)).toBe(true);
+    const meta = await db.getMeta();
+    expect(meta.pendingPurges).toEqual([id]);
+    expect(meta.purgedDocs).toEqual([id]);
+    // A detached copy is handed out for a purged id; nothing is persisted or queued for sync.
+    const local: string[] = [];
+    v.onLocalUpdate((docId) => local.push(docId));
+    appendParagraph(await v.openDoc(id), "late");
+    await v.flush();
+    expect(local).toEqual([]);
+    expect(await db.getDocState(id)).toBeUndefined();
+  });
+
+  it("another device's catalog key deletion purges the doc's local state there (state, outbox, memory)", async () => {
+    const a = await openVault(await freshDb());
+    const dbB = await freshDb();
+    const b = await openVault(dbB);
+    const pipe = (from: Vault, to: Vault) => from.onLocalUpdate((docId, u) => void to.applyRemoteUpdate(docId, u));
+    pipe(a, b);
+    const keep = await a.createDoc({ title: "keep" });
+    const gone = await a.createDoc({ title: "gone" });
+    appendParagraph(await a.openDoc(gone), "shared text");
+    await a.flush();
+    await b.flush();
+    const yb = await b.openDoc(gone);
+    expect(await b.getDocText(gone)).toBe("shared text");
+    appendParagraph(yb, "B's unsynced edit");
+    await b.outboxIdle();
+    expect((await dbB.listOutbox()).some((r) => r.docId === gone)).toBe(true);
+    const seen: [string, boolean][] = [];
+    b.onDocPurged((docId, local) => seen.push([docId, local]));
+
+    await a.purgeDoc(gone);
+    await a.flush();
+    await b.flush();
+    await b.purgeSettled(gone);
+    expect(seen).toEqual([[gone, false]]);
+    expect(b.getMeta(gone)).toBeUndefined();
+    expect(b.getMeta(keep)?.title).toBe("keep");
+    expect(await dbB.getDocState(gone)).toBeUndefined();
+    expect((await dbB.listOutbox()).some((r) => r.docId === gone)).toBe(false);
+    const metaB = await dbB.getMeta();
+    expect(metaB.purgedDocs).toEqual([gone]);
+    expect(metaB.pendingPurges).toBeUndefined(); // only the purging device cleans the relay
+    // Late (stale) updates for the purged doc are ignored.
+    await b.applyRemoteUpdate(gone, await a.encodeDocState(keep));
+    expect(await dbB.getDocState(gone)).toBeUndefined();
+  });
+
+  it("content arriving before its catalog entry is NOT deleted", async () => {
+    const a = await openVault(await freshDb());
+    const dbB = await freshDb();
+    const b = await openVault(dbB);
+    const id = await a.createDoc({ title: "Early" });
+    appendParagraph(await a.openDoc(id), "content first");
+    await a.flush();
+    // Content first: B has no catalog entry for it yet.
+    await b.applyRemoteUpdate(id, await a.encodeDocState(id));
+    expect(b.getMeta(id)).toBeUndefined();
+    let purges = 0;
+    b.onDocPurged(() => purges++);
+    // Unrelated catalog traffic (other docs created) must not purge it.
+    const other = await a.createDoc({ title: "Other" });
+    await b.applyRemoteUpdate(CATALOG_ID, await a.encodeDocState(CATALOG_ID));
+    expect(b.getMeta(other)?.title).toBe("Other");
+    expect(purges).toBe(0);
+    expect(await dbB.getDocState(id)).toBeDefined();
+    expect(b.getMeta(id)?.title).toBe("Early");
+    expect(await b.getDocText(id)).toBe("content first");
+  });
+
+  it("a catalog snapshot with an already-deleted key doesn't purge content that arrived before it", async () => {
+    // B gets a doc's content, then a catalog state in which that doc was created AND purged (never seen by B as a
+    // key): no "delete" event fires, the content stays (an invisible orphan; documented limitation).
+    const a = await openVault(await freshDb());
+    const dbB = await freshDb();
+    const b = await openVault(dbB);
+    const id = await a.createDoc({ title: "Short-lived" });
+    appendParagraph(await a.openDoc(id), "x");
+    await a.flush();
+    await b.applyRemoteUpdate(id, await a.encodeDocState(id));
+    await a.purgeDoc(id);
+    await b.applyRemoteUpdate(CATALOG_ID, await a.encodeDocState(CATALOG_ID));
+    expect(b.getMeta(id)).toBeUndefined();
+    expect(b.isPurged(id)).toBe(false);
+    expect(await dbB.getDocState(id)).toBeDefined();
+  });
+
+  it("startup sweep removes stored state left behind by an interrupted purge", async () => {
+    const name = `sweep-${Math.random()}`;
+    const db = await freshDb(name);
+    const v = await openVault(db);
+    const id = await v.createDoc({ title: "x" });
+    appendParagraph(await v.openDoc(id), "y");
+    await v.purgeDoc(id);
+    await v.close();
+    // Simulate a crash after the meta write but before the state deletion.
+    await db.putDocState(id, new Uint8Array([0, 0]));
+    const { db: db2 } = await reopen(name);
+    expect(await db2.getDocState(id)).toBeUndefined();
+  });
+
   it("createDoc with markdown uses the injected initializer", async () => {
     const db = await freshDb();
     await expect((await openVault(db)).createDoc({ markdown: "# x" })).rejects.toThrow();
@@ -462,6 +574,39 @@ describe("Vault leader/follower tabs", () => {
     expect(again.getMeta(id)?.title).toBe("Survivor");
     expect(await again.getDocText(id)).toBe("before\nwhile leaderless\nas leader");
     expect((await t.followerDb.listOutbox()).some((r) => r.docId === id)).toBe(true);
+  });
+
+  it("purges across tabs: a follower's purge is persisted by the leader; followers only drop the doc in memory", async () => {
+    const t = await tabs();
+    const a = await t.leader.createDoc({ title: "A" });
+    const b = await t.leader.createDoc({ title: "B" });
+    appendParagraph(await t.leader.openDoc(a), "aaa");
+    appendParagraph(await t.leader.openDoc(b), "bbb");
+    await t.leader.flush();
+    await until(() => !!t.follower.getMeta(a) && !!t.follower.getMeta(b), "catalog on follower");
+    const fa = await t.follower.openDoc(a);
+    const followerSeen: [string, boolean][] = [];
+    t.follower.onDocPurged((id, local) => followerSeen.push([id, local]));
+    const leaderSeen: [string, boolean][] = [];
+    t.leader.onDocPurged((id, local) => leaderSeen.push([id, local]));
+
+    // Leader purges A: the follower drops its open copy without writing anything.
+    await t.leader.purgeDoc(a);
+    await until(() => followerSeen.length === 1, "follower saw the purge");
+    expect(followerSeen).toEqual([[a, true]]);
+    expect(t.follower.getMeta(a)).toBeUndefined();
+    appendParagraph(fa, "edit on a destroyed doc goes nowhere");
+    // Follower purges B: the leader cleans up storage and queues the relay purge.
+    await t.follower.purgeDoc(b);
+    await until(() => leaderSeen.some(([id]) => id === b), "leader saw the follower's purge");
+    await t.leader.purgeSettled(b);
+    expect(leaderSeen).toEqual([[a, true], [b, true]]);
+    expect(await t.leaderDb.getDocState(a)).toBeUndefined();
+    expect(await t.leaderDb.getDocState(b)).toBeUndefined();
+    expect((await t.leaderDb.getMeta()).pendingPurges?.sort()).toEqual([a, b].sort());
+    await t.leader.flush();
+    expect((await t.leaderDb.listOutbox()).some((r) => r.docId === a || r.docId === b)).toBe(false);
+    expect(t.writes).toEqual([]);
   });
 
   it("followers re-send their open docs to a newly promoted leader", async () => {

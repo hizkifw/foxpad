@@ -18,9 +18,21 @@
  *   TAB_ORIGIN. A follower can be promoted when the leader goes away. "solo" (default) = single tab, no link.
  * - Storage failures are reported through onError() (the shell shows a toast). A failed outbox write also resets
  *   meta.syncedOnce so the next connection re-uploads full doc states (the lost record is contained in them).
+ *
+ * Purging ("Delete forever", "Empty trash", the untouched Welcome doc before a merge)
+ * - purgeDoc(id) only deletes the doc's key from the catalog Y.Map. Everything else follows from observing that key
+ *   deletion (Y.Map event action "delete"), whichever way it arrived: a local purge, another tab (TAB_ORIGIN) or
+ *   another device (REMOTE_ORIGIN). A doc id merely missing from the catalog is never treated as purged: content can
+ *   legitimately arrive before its catalog entry during sync.
+ * - On a key deletion every tab drops the doc from memory and notifies onDocPurged() listeners (the shell closes the
+ *   editor). The leader/solo tab then records the id in meta.purgedDocs (capped) and, for purges made on this device,
+ *   in meta.pendingPurges (the sync client asks the relay to delete the doc's rows), and deletes the doc's stored
+ *   state and outbox records. Followers never write; a follower's purge reaches the leader as a catalog update.
+ * - Updates for a purged id are ignored afterwards (applyRemoteUpdate, follower edits), and leftover stored state of
+ *   ids in meta.purgedDocs is swept at startup (crash between the catalog write and the state deletion).
  */
 import * as Y from "yjs";
-import type { FoxpadDB } from "./idb";
+import { PURGED_DOCS_CAP, type FoxpadDB } from "./idb";
 
 export const CATALOG_ID = "catalog";
 export const REMOTE_ORIGIN: unique symbol = Symbol("foxpad:remote");
@@ -80,6 +92,12 @@ interface LoadedDoc {
 }
 
 export type VaultErrorKind = "outbox" | "save";
+/**
+ * `local`: purged on this device (by this or another tab), as opposed to observed from another device. A follower
+ * can't tell the two apart (the leader relays both) and reports true; that only matters if it is promoted, where an
+ * extra (idempotent) relay purge is harmless.
+ */
+export type DocPurgedListener = (docId: string, local: boolean) => void;
 export type VaultErrorListener = (kind: VaultErrorKind, error: unknown) => void;
 
 const DEFAULT_TITLE = "Untitled";
@@ -95,6 +113,13 @@ export class Vault {
   private readonly localListeners = new Set<(docId: string, update: Uint8Array) => void>();
   private readonly catalogListeners = new Set<() => void>();
   private readonly errorListeners = new Set<VaultErrorListener>();
+  private readonly purgeListeners = new Set<DocPurgedListener>();
+  /** Purged doc ids (meta.purgedDocs + every purge observed since open). */
+  private readonly purged = new Set<string>();
+  /** Purges made in this tab while it was a follower (persisted if it is promoted). */
+  private readonly followerPurges = new Set<string>();
+  /** Leader/solo: completion of the local cleanup of each purge. */
+  private readonly purgeDone = new Map<string, Promise<void>>();
   /** Final states of closed docs whose save hasn't succeeded yet (retried by flush). */
   private readonly orphanStates = new Map<string, Uint8Array>();
   private readonly lastMetaBump = new Map<string, number>();
@@ -127,10 +152,19 @@ export class Vault {
   static async open(db: FoxpadDB, opts: VaultOptions = {}): Promise<Vault> {
     const v = new Vault(db, opts);
     if (opts.tabs && v._role !== "solo") v.unsubTabs = opts.tabs.subscribe((m) => v.handleTabMessage(m));
+    for (const id of (await db.getMeta()).purgedDocs ?? []) v.purged.add(id);
     await v.loadInto(CATALOG_ID, v.catalog);
+    v.docsMap.observe((ev, tr) => {
+      for (const [key, change] of ev.changes.keys) {
+        if (change.action === "delete") v.onDocKeyDeleted(key, tr.origin !== REMOTE_ORIGIN);
+      }
+    });
     v.docsMap.observeDeep(() => v.emitCatalogChange());
     if (v._role === "follower") await v.requestState(CATALOG_ID);
-    else v.attachPersistence();
+    else {
+      v.attachPersistence();
+      await v.sweepPurged().catch(logError);
+    }
     return v;
   }
 
@@ -186,6 +220,10 @@ export class Vault {
     this._role = "leader";
     for (const w of this.stateWaiters.values()) w();
     this.attachPersistence();
+    // Purges made here while following may never have reached the old leader.
+    for (const id of this.followerPurges) void this.persistPurge(id, true);
+    this.followerPurges.clear();
+    await this.sweepPurged().catch(logError);
     for (const [id, l] of [...this.loaded]) {
       await this.run(id, async () => {
         await this.hydrate(id, l.ydoc);
@@ -213,6 +251,7 @@ export class Vault {
 
   /** Leader: a follower's local edit. Applied like a local edit (outbox, state, sync) and re-broadcast. */
   private async applyFromFollower(docId: string, update: Uint8Array): Promise<void> {
+    if (this.purged.has(docId)) return;
     try {
       const ydoc = await this.openDoc(docId);
       if (this.closed) return;
@@ -318,30 +357,100 @@ export class Vault {
   }
 
   /**
-   * Removes a doc entirely (catalog entry, stored state, outbox records), as if it never existed on this device.
-   * Used to drop the untouched first-run Welcome doc before merging into another vault.
+   * Permanently removes a doc ("Delete forever"): deletes its catalog key, which propagates to other tabs and devices
+   * through the catalog CRDT; every tab/device then drops the doc (see header). Leader/solo: resolves once the stored
+   * state and outbox records are gone. Follower: resolves right away (the leader does the storage work).
+   * Also used to drop the untouched first-run Welcome doc before merging into another vault.
    */
   async purgeDoc(id: string): Promise<void> {
     this.assertOpen();
-    if (this._role === "follower") throw new Error("purgeDoc must run in the leader tab");
     if (id === CATALOG_ID) return;
-    const l = this.loaded.get(id);
-    if (l) {
-      this.loaded.delete(id);
-      if (l.timer) clearTimeout(l.timer);
-      l.ydoc.off("update", l.handler);
-      l.ydoc.destroy();
-    }
+    if (this.docsMap.has(id)) this.catalog.transact(() => this.docsMap.delete(id));
+    else if (!this.purged.has(id)) this.onDocKeyDeleted(id, true); // no catalog entry: still clean up local state
+    await this.purgeDone.get(id);
+  }
+
+  /** True if `id` was purged (by any device, as far as this device knows). */
+  isPurged(id: string): boolean {
+    return this.purged.has(id);
+  }
+
+  /** Resolves when this tab's local cleanup of a purge (meta + storage) has finished. */
+  purgeSettled(id: string): Promise<void> {
+    return this.purgeDone.get(id) ?? Promise.resolve();
+  }
+
+  /** Fires (synchronously, in every tab) when a doc is purged, before its Y.Doc is destroyed. */
+  onDocPurged(cb: DocPurgedListener): () => void {
+    this.purgeListeners.add(cb);
+    return () => this.purgeListeners.delete(cb);
+  }
+
+  /** A catalog key was deleted (or purgeDoc was called for an id without one). */
+  private onDocKeyDeleted(id: string, local: boolean): void {
+    if (id === CATALOG_ID || this.closed) return;
+    this.purged.add(id);
+    const l = this.detachLoaded(id);
     this.orphanStates.delete(id);
+    this.tabBuffer.delete(id);
     const t = this.metaBumpTimers.get(id);
     if (t) clearTimeout(t);
     this.metaBumpTimers.delete(id);
-    if (this.docsMap.has(id)) this.catalog.transact(() => this.docsMap.delete(id));
-    await this.outboxQueue;
-    await this.run(id, async () => {
+    this.lastMetaBump.delete(id);
+    for (const cb of [...this.purgeListeners]) {
+      try {
+        cb(id, local);
+      } catch (e) {
+        logError(e);
+      }
+    }
+    l?.ydoc.destroy();
+    if (this._role === "follower") {
+      if (local) this.followerPurges.add(id);
+      return;
+    }
+    void this.persistPurge(id, local);
+  }
+
+  /** Unregisters a loaded doc without saving it (the Y.Doc itself stays usable until destroyed). */
+  private detachLoaded(id: string): LoadedDoc | undefined {
+    const l = this.loaded.get(id);
+    if (!l) return undefined;
+    this.loaded.delete(id);
+    if (l.timer) clearTimeout(l.timer);
+    l.ydoc.off("update", l.handler);
+    return l;
+  }
+
+  /** Leader/solo: record the purge in meta, then delete the doc's stored state and outbox records. */
+  private persistPurge(id: string, local: boolean): Promise<void> {
+    const done = this.run(id, async () => {
+      await this.db.updateMeta((cur) => ({
+        purgedDocs: [...(cur.purgedDocs ?? []).filter((x) => x !== id), id].slice(-PURGED_DOCS_CAP),
+        ...(local ? { pendingPurges: [...new Set([...(cur.pendingPurges ?? []), id])] } : {}),
+      }));
+      // An outbox write for this doc may still be queued.
+      await this.outboxQueue;
       await this.db.deleteDocState(id);
       await this.db.deleteOutboxForDoc(id);
+    }).catch((e) => this.reportError("save", e));
+    this.purgeDone.set(id, done);
+    void done.then(() => {
+      if (this.purgeDone.get(id) === done) this.purgeDone.delete(id);
     });
+    return done;
+  }
+
+  /** Leader/solo: delete stored state left behind by an interrupted purge. */
+  private async sweepPurged(): Promise<void> {
+    if (this.purged.size === 0) return;
+    for (const id of await this.db.listDocStateIds()) {
+      if (id === CATALOG_ID || !this.purged.has(id) || this.docsMap.has(id) || this.loaded.has(id)) continue;
+      await this.run(id, async () => {
+        await this.db.deleteDocState(id);
+        await this.db.deleteOutboxForDoc(id);
+      });
+    }
   }
 
   onLocalUpdate(cb: (docId: string, update: Uint8Array) => void): () => void {
@@ -362,8 +471,11 @@ export class Vault {
       const existing = this.loaded.get(id);
       if (existing) return existing.ydoc;
       const ydoc = new Y.Doc({ guid: id });
+      // A purged doc is never registered (it would be persisted and synced again): hand out a detached copy.
+      if (this.purged.has(id)) return ydoc;
       await this.loadInto(id, ydoc);
       await this.requestState(id);
+      if (this.purged.has(id)) this.detachLoaded(id); // purged while loading
       return ydoc;
     }).finally(() => this.loading.delete(id));
     this.loading.set(id, p);
@@ -400,7 +512,9 @@ export class Vault {
 
   async applyRemoteUpdate(docId: string, update: Uint8Array): Promise<void> {
     this.assertOpen();
+    if (this.purged.has(docId)) return; // stale rows of a purged doc: never resurrect its local state
     await this.run(docId, async () => {
+      if (this.purged.has(docId)) return;
       const l = this.loaded.get(docId);
       if (l) {
         Y.applyUpdate(l.ydoc, update, REMOTE_ORIGIN);
@@ -475,6 +589,7 @@ export class Vault {
     this.localListeners.clear();
     this.catalogListeners.clear();
     this.errorListeners.clear();
+    this.purgeListeners.clear();
     await Promise.allSettled([this.outboxQueue, ...this.chains.values()]);
     this.db.setBeforeOutboxDelete(null);
     if (typeof removeEventListener === "function") {

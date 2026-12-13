@@ -140,6 +140,45 @@ export async function askPairing(
   return { kind: "pair", vaultKey: newKeyB64, mode: choice, keepPrevious: canSwitchBack };
 }
 
+/** What the pairing flow needs from the app shell. */
+export type LinkApp = Pick<AppContext, "vault" | "vaultKey" | "db" | "changeVault" | "toast">;
+
+/**
+ * The one device-link flow, shared by an opened `#pair=` link (boot), Paste link and Scan QR code: always-confirm
+ * dialog (askPairing), then the vault change runs in the leader tab (changeVault) and every tab reloads.
+ */
+export async function linkDevice(
+  app: LinkApp,
+  hash: string,
+  onLinking?: () => void,
+): Promise<"linked" | "invalid" | "same" | "cancelled"> {
+  const res = await askPairing(app, hash);
+  if (typeof res === "object") {
+    onLinking?.();
+    await app.changeVault?.(res); // reloads every tab on success
+    return "linked";
+  }
+  if (res === "cancelled") app.toast("Device link cancelled. This device keeps its own documents.");
+  else if (res === "same") app.toast(ALREADY_LINKED);
+  return res;
+}
+
+export const ALREADY_LINKED = "This device is already linked to that vault.";
+
+/* ---------------- Link this device (new device / installed app side) ---------------- */
+
+/** Chooser, Paste link and the scanner launcher live in their own chunk (./link-device), loaded on first use. */
+function linkUi(app: LinkApp, run: (m: typeof import("./link-device")) => unknown): void {
+  import("./link-device").then(run, (err) => {
+    console.warn("[foxpad] couldn't load device linking", err);
+    app.toast(navigator.onLine === false ? "Linking a device needs a connection the first time." : "Couldn't load device linking.");
+  });
+}
+/** "Link this device": chooser between Scan QR code and Paste link (palette, first-run hint). */
+export const openLinkChooser = (app: LinkApp) => linkUi(app, (m) => m.openLinkChooser(app));
+const openPasteLink = (app: LinkApp) => linkUi(app, (m) => m.openPasteLink(app));
+const startScan = (app: LinkApp) => linkUi(app, (m) => m.startScan(app));
+
 /**
  * Performs a vault-key change on storage. Leader tab only, with sync already stopped; closes `vault`. The caller
  * then tells every tab to reload.
@@ -168,6 +207,8 @@ export async function applyVaultChange(ctx: { db: FoxpadDB; vault: Vault }, op: 
       syncEnabled: true,
       taintedDocs: undefined,
       welcomeDocId: undefined,
+      // Purges were for the old vault's relay (the dropped Welcome doc never reached the new one).
+      pendingPurges: undefined,
     });
     return;
   }
@@ -346,7 +387,28 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
   const reveal = h("div", { class: "fp-pair-reveal" });
   const showBtn = btn("Show link", "", () => void showLink());
   reveal.append(showBtn);
-  const linkBlock = h("div", { class: "fp-link-device" }, h("h4", { text: "Link another device" }), warning, reveal);
+  const scanBtn = btn("Scan QR code", "", () => startScan(app));
+  const pasteBtn = btn("Paste link", "", () => openPasteLink(app));
+  const linkBlock = h(
+    "div",
+    { class: "fp-link-device" },
+    h("h4", { text: "Link another device" }),
+    h(
+      "p",
+      { class: "fp-muted fp-linkdev-roles" },
+      h("strong", { text: "On the device that has your docs:" }),
+      " Show link. ",
+      h("strong", { text: "On the new device (or the installed app):" }),
+      " Scan QR code or Paste link.",
+    ),
+    h("div", { class: "fp-linkdev-give" }, h("h5", { text: "This device has the docs" }), warning, reveal),
+    h(
+      "div",
+      { class: "fp-linkdev-take" },
+      h("h5", { text: "This is the new device" }),
+      h("div", { class: "fp-row" }, scanBtn, pasteBtn),
+    ),
+  );
   // While sync is off, the link flow sits behind a call to action.
   const linkCta = btn("Link a device…", "primary", () => {
     linkCta.hidden = true;
@@ -457,6 +519,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
       h("div", { class: "fp-qr-box" }, qrSvg(url, "QR code of the device link")),
       h("div", { class: "fp-row" }, input, copy, hide),
       h("p", { class: "fp-muted fp-pair-hint", text: "Anyone who sees this link can read all your docs." }),
+      h("p", { class: "fp-muted fp-ios-note", text: "On iPhone, the Home Screen app can't open links — scan this code from inside the app instead." }),
       msg,
     );
     copy.focus();

@@ -482,4 +482,75 @@ describe("SyncClient", () => {
     },
     60_000,
   );
+
+  it("purge made while sync is off: pendingPurges is sent on connect, cleared on purged; the other device drops the doc", async () => {
+    const key = generateVaultKey();
+    const a = await device(key);
+    const b = await device(key);
+    const keep = await a.vault.createDoc({ title: "Keep" });
+    const gone = await a.vault.createDoc({ title: "Gone" });
+    await write(a, keep, "kept text");
+    await write(a, gone, "doomed text");
+    a.client.start();
+    await settled(a);
+    b.client.start();
+    await settled(b);
+    await waitFor(async () => (await b.vault.getDocText(gone)) === "doomed text", 10_000, "B has the doc");
+
+    a.client.stop();
+    a.vault.deleteDoc(gone);
+    await a.vault.purgeDoc(gone);
+    expect((await a.db.getMeta()).pendingPurges).toEqual([gone]);
+    expect((await rawPullAll(a.keys)).some((u) => u.docId === gone)).toBe(true); // nothing sent while stopped
+
+    a.client.start();
+    await settled(a);
+    await waitFor(async () => (await a.db.getMeta()).pendingPurges === undefined, 5000, "pendingPurges cleared");
+    const rows = await rawPullAll(a.keys);
+    expect(rows.some((u) => u.docId === gone)).toBe(false);
+    expect(rows.some((u) => u.docId === keep)).toBe(true);
+
+    await waitFor(() => b.vault.getMeta(gone) === undefined, 10_000, "catalog delete reached B");
+    await b.vault.purgeSettled(gone);
+    expect(await b.db.getDocState(gone)).toBeUndefined();
+    expect((await b.db.getMeta()).pendingPurges).toBeUndefined();
+    expect(await b.vault.getDocText(keep)).toBe("kept text");
+  });
+
+  it("live purge: relay rows go at once; late rows for the purged doc are not applied and get purged again", async () => {
+    const key = generateVaultKey();
+    const a = await device(key);
+    const b = await device(key);
+    a.client.start();
+    b.client.start();
+    await settled(a);
+    await settled(b);
+    const id = await a.vault.createDoc({ title: "Live purge" });
+    await write(a, id, "hello");
+    await waitFor(async () => (await b.vault.getDocText(id)) === "hello", 10_000, "B has it");
+
+    await b.vault.purgeDoc(id); // purged on B this time
+    await settled(b);
+    await waitFor(async () => !(await rawPullAll(b.keys)).some((u) => u.docId === id), 5000, "rows purged");
+    await waitFor(() => a.vault.getMeta(id) === undefined, 5000, "A dropped it");
+    await a.vault.purgeSettled(id);
+    expect(await a.db.getDocState(id)).toBeUndefined();
+
+    // A stale device pushes an edit for the purged doc after the fact: an orphan row appears…
+    const r = await Raw.open(a.keys.vaultId);
+    r.send({ t: "auth", authToken: a.keys.authToken });
+    await r.next("auth_ok");
+    const src = new Y.Doc();
+    appendParagraph(src, "STALE-EDIT");
+    r.send({ t: "push", clientMsgId: "stale", docId: id, payload: toBase64Url(await encryptUpdate(a.keys, id, Y.encodeStateAsUpdate(src))) });
+    await r.next("ack");
+    r.close();
+    // …which the online devices don't apply, and answer with another purge.
+    await waitFor(async () => !(await rawPullAll(a.keys)).some((u) => u.docId === id), 5000, "orphan row purged again");
+    await settled(a);
+    await settled(b);
+    expect(await a.db.getDocState(id)).toBeUndefined();
+    expect(await b.db.getDocState(id)).toBeUndefined();
+    expect(a.vault.getMeta(id)).toBeUndefined();
+  });
 });

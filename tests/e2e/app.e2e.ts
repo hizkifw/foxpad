@@ -188,6 +188,66 @@ async function setOffline(ctx: BrowserContext, offline: boolean): Promise<void> 
   await ctx.setOffline(offline);
 }
 
+/** Moves a doc to the trash via its sidebar menu. */
+async function trashDoc(p: Page, title: string): Promise<void> {
+  await p.locator(".fp-sb-list .fp-doc", { hasText: title }).locator(".fp-doc-more").click();
+  await p.click('.fp-menu-item:text("Move to trash")');
+  await until(async () => !(await sidebarTitles(p)).includes(title), `${title} trashed`);
+}
+
+// textContent: the <details> may be closed (innerText is empty then).
+const trashTitles = (p: Page) => p.locator(".fp-trash-list .fp-doc-title").allTextContents();
+
+async function openTrash(p: Page): Promise<void> {
+  const open = await p.locator(".fp-trash").evaluate((el) => (el as HTMLDetailsElement).open);
+  if (!open) await p.click(".fp-trash summary");
+}
+
+/** "Delete forever" on a trashed doc, confirmed in the dialog. */
+async function deleteForever(p: Page, title: string): Promise<void> {
+  await openTrash(p);
+  await p.locator(".fp-trash-list .fp-doc", { hasText: title }).locator(".fp-doc-forever").click();
+  const dlg = p.locator(".fp-dialog", { hasText: "Delete forever?" });
+  await dlg.waitFor();
+  await dlg.locator("button:has-text('Delete forever')").click();
+  await until(async () => !(await trashTitles(p)).includes(title), `${title} deleted forever`);
+}
+
+/** Every stored Yjs state + outbox record in this origin's IndexedDB, as latin1 text (for marker searches). */
+async function idbDump(p: Page): Promise<string> {
+  return p.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((res, rej) => {
+      const r = indexedDB.open("foxpad-v1");
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    const all = (store: string) =>
+      new Promise<{ state?: Uint8Array; update?: Uint8Array }[]>((res, rej) => {
+        const r = db.transaction(store).objectStore(store).getAll();
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+    const recs = [...(await all("docs")), ...(await all("outbox"))];
+    db.close();
+    return recs.map((r) => new TextDecoder().decode(r.state ?? r.update)).join("\n");
+  });
+}
+
+/** Rows stored in the relay's DO SQLite for one doc id (all vaults). */
+function relayRows(docId: string): number {
+  let n = 0;
+  for (const f of doSqliteFiles()) {
+    const db = new DatabaseSync(f, { readOnly: true });
+    try {
+      const has = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='updates'").get();
+      if (has) n += (db.prepare("SELECT count(*) AS n FROM updates WHERE doc_id = ?").get(docId) as { n: number }).n;
+    } finally {
+      db.close();
+    }
+  }
+  return n;
+}
+
 /* ------------------------------------------------------------------ server */
 
 async function freePort(): Promise<number> {
@@ -382,7 +442,7 @@ async function phase1(): Promise<void> {
     await p.click('.fp-menu-item:text("Move to trash")');
     await until(async () => !(await sidebarTitles(p)).includes("Yak renamed"), "trashed");
     await p.click(".fp-trash summary");
-    await p.locator(".fp-trash-list .fp-doc", { hasText: "Yak renamed" }).locator("button").click();
+    await p.locator(".fp-trash-list .fp-doc", { hasText: "Yak renamed" }).locator("button:has-text('Restore')").click();
     await until(async () => (await sidebarTitles(p)).includes("Yak renamed"), "restored");
     // search
     await p.fill('.fp-sb-search input', "zanzibar");
@@ -515,6 +575,62 @@ async function phase1(): Promise<void> {
     await shot(m, "11-mobile-drawer");
     assertNoSync(mctx, "mobile first launch");
     await mctx.close();
+  });
+
+  await scenario("trash: count, Delete forever (confirm, Cancel focused), Empty trash (confirm); gone after reload", async () => {
+    await newDoc(p, "Purge one", "PURGE-ONE-MARKER");
+    await newDoc(p, "Purge two", "PURGE-TWO-MARKER");
+    await newDoc(p, "Purge three", "PURGE-THREE-MARKER");
+    await p.waitForTimeout(700); // persisted, so the purge really has something to delete
+    assert((await idbDump(p)).includes("PURGE-ONE-MARKER"), "marker stored before purge");
+    for (const t of ["Purge one", "Purge two", "Purge three"]) await trashDoc(p, t);
+    const summary = p.locator(".fp-trash summary");
+    await until(async () => (await summary.innerText()) === "Trash (3)", "trash count 3");
+    await openTrash(p);
+    eq(JSON.stringify((await trashTitles(p)).sort()), JSON.stringify(["Purge one", "Purge three", "Purge two"]), "trash list");
+
+    // Delete forever: Cancel is focused (Enter cancels), then confirm.
+    const item = p.locator(".fp-trash-list .fp-doc", { hasText: "Purge one" });
+    eq(await item.locator(".fp-doc-forever").getAttribute("aria-label"), "Delete Purge one forever", "accessible name");
+    await item.locator(".fp-doc-forever").focus();
+    await p.keyboard.press("Enter");
+    const dlg = p.locator(".fp-dialog", { hasText: "Delete forever?" });
+    await dlg.waitFor();
+    assert((await dlg.innerText()).includes("Permanently delete “Purge one”? This removes it from all your linked devices and can't be undone."), `dialog text: ${await dlg.innerText()}`);
+    eq(await p.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
+    await shot(p, "18-delete-forever-confirm");
+    await p.keyboard.press("Enter");
+    await until(async () => (await dlg.count()) === 0, "dialog closed");
+    eq(await summary.innerText(), "Trash (3)", "cancel keeps the doc");
+    await item.locator(".fp-doc-forever").click();
+    await dlg.locator("button:has-text('Delete forever')").click();
+    await until(async () => (await summary.innerText()) === "Trash (2)", "trash count 2");
+    assert(!(await trashTitles(p)).includes("Purge one"), "purged doc left the trash");
+    eq(await p.evaluate(() => document.activeElement?.classList.contains("fp-doc-forever")), true, "focus stays in the trash list");
+
+    // Empty trash.
+    await p.click(".fp-trash-empty");
+    const dlg2 = p.locator(".fp-dialog", { hasText: "Empty trash?" });
+    await dlg2.waitFor();
+    assert((await dlg2.innerText()).includes("Permanently delete 2 documents? This removes them from all your linked devices and can't be undone."), `dialog text: ${await dlg2.innerText()}`);
+    eq(await p.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
+    await shot(p, "19-empty-trash-confirm");
+    await dlg2.locator("button:has-text('Empty trash')").click();
+    await until(() => p.locator(".fp-trash").evaluate((el) => (el as HTMLElement).hidden), "trash section gone");
+    for (const t of ["Purge one", "Purge two", "Purge three"]) assert(!(await sidebarTitles(p)).includes(t), `${t} in doc list`);
+    await until(async () => !/PURGE-(ONE|TWO|THREE)-MARKER/.test(await idbDump(p)), "local state deleted");
+
+    await p.reload();
+    await p.waitForSelector("#fp-editor .ProseMirror");
+    await p.waitForTimeout(300);
+    eq(await p.locator(".fp-trash").evaluate((el) => (el as HTMLElement).hidden), true, "trash still empty after reload");
+    for (const t of ["Purge one", "Purge two", "Purge three"]) assert(!(await sidebarTitles(p)).includes(t), `${t} back after reload`);
+    assert(!/PURGE-(ONE|TWO|THREE)-MARKER/.test(await idbDump(p)), "local state back after reload");
+    // The palette only offers "Empty trash" while there is something in it.
+    await p.keyboard.press(`${MOD}+Shift+K`);
+    await p.locator(".fp-palette-input").fill("empty trash");
+    eq(await p.locator(".fp-palette-item").filter({ hasText: "Empty trash" }).count(), 0, "no Empty trash command");
+    await p.keyboard.press("Escape");
   });
 
   await scenario("phase 1 never contacted the sync relay", async () => {
@@ -724,6 +840,28 @@ async function phase2(): Promise<void> {
     await until(async () => (await editorText(b)).includes("AFTER-STOP-A"), "B caught up with A", 15_000);
     await until(async () => (await editorText(a)).includes("AFTER-STOP-B"), "A got B's edit", 15_000);
     await until(async () => (await editorText(a)) === (await editorText(b)), "same text", 15_000);
+  });
+
+  await scenario("Delete forever on A removes the doc from B (trash + list) and its rows from the relay", async () => {
+    await waitSynced(a, b);
+    await newDoc(a, "Doomed shared", "DOOMED-MARKER");
+    const docId = await a.locator(".fp-sb-list .fp-doc", { hasText: "Doomed shared" }).getAttribute("data-id");
+    assert(docId, "doc id");
+    await until(async () => (await sidebarTitles(b)).includes("Doomed shared"), "B got the doc", 15_000);
+    await waitSynced(a, b);
+    await until(() => relayRows(docId) > 0, "relay stores the doc's rows");
+    await trashDoc(a, "Doomed shared");
+    await until(async () => (await trashTitles(b)).includes("Doomed shared"), "in B's trash", 15_000);
+    await deleteForever(a, "Doomed shared");
+    await until(async () => !(await trashTitles(b)).includes("Doomed shared") && !(await sidebarTitles(b)).includes("Doomed shared"), "gone from B", 15_000);
+    await waitSynced(a, b);
+    await until(() => relayRows(docId) === 0, "relay rows deleted", 15_000);
+    await until(async () => !(await idbDump(b)).includes("DOOMED-MARKER"), "B's local state deleted");
+    assert(!(await idbDump(a)).includes("DOOMED-MARKER"), "A's local state deleted");
+    await b.reload();
+    await b.waitForSelector("#fp-editor .ProseMirror", { timeout: 15_000 });
+    await waitSynced(b);
+    assert(!(await trashTitles(b)).includes("Doomed shared") && !(await sidebarTitles(b)).includes("Doomed shared"), "back on B after reload");
   });
 
   await scenario("DO SQLite holds no plaintext", async () => {
@@ -948,6 +1086,22 @@ async function phase4(): Promise<void> {
     eq(JSON.stringify(roles), JSON.stringify(["follower", "leader"]), "exactly one leader");
   });
 
+  await scenario("Delete forever in the follower tab: the leader persists it, both tabs drop it, gone after reload", async () => {
+    const leader = (await role(t1)) === "leader" ? t1 : t2;
+    const follower = leader === t1 ? t2 : t1;
+    await newDoc(leader, "Tab purge", "TAB-PURGE-MARKER");
+    await until(async () => (await sidebarTitles(follower)).includes("Tab purge"), "follower sees the doc");
+    await trashDoc(leader, "Tab purge");
+    await until(async () => (await trashTitles(follower)).includes("Tab purge"), "follower sees it in the trash");
+    await deleteForever(follower, "Tab purge");
+    await until(async () => !(await trashTitles(leader)).includes("Tab purge"), "leader dropped it");
+    await until(async () => !(await idbDump(leader)).includes("TAB-PURGE-MARKER"), "leader deleted the stored state");
+    await until(async () => (await status(leader)) === "synced", "relay purge done", 20_000);
+    await follower.reload();
+    await follower.waitForSelector("#fp-editor .ProseMirror", { timeout: 15_000 });
+    assert(!(await trashTitles(follower)).includes("Tab purge") && !(await sidebarTitles(follower)).includes("Tab purge"), "back after reload");
+  });
+
   await scenario("close the leader tab: the other tab takes over, keeps editing, syncs to another device and persists", async () => {
     const leader = (await role(t1)) === "leader" ? t1 : t2;
     const other = leader === t1 ? t2 : t1;
@@ -988,9 +1142,173 @@ async function phase4(): Promise<void> {
   await ctx.close();
 }
 
+/* ================================================================== Link from inside the app */
+// Pairing started on the new device (an installed iPhone app can't open device links): Paste link, Scan QR code
+// with Chrome's fake camera fed a .y4m of device A's QR code, and the camera-denied fallback.
+
+/** Writes a one-frame 640x480 I420 .y4m with `text` as a QR code (Chrome loops it as a fake camera). */
+async function qrY4m(text: string, file: string): Promise<void> {
+  const { encode } = await import("uqr");
+  const qr = encode(text, { ecc: "M", border: 4 });
+  const W = 640, H = 480;
+  const scale = Math.floor(400 / qr.size);
+  const ox = Math.floor((W - qr.size * scale) / 2), oy = Math.floor((H - qr.size * scale) / 2);
+  const y = Buffer.alloc(W * H, 120); // grey "desk" around the code
+  for (let r = 0; r < qr.size * scale; r++)
+    for (let c = 0; c < qr.size * scale; c++)
+      y[(oy + r) * W + ox + c] = qr.data[Math.floor(r / scale)][Math.floor(c / scale)] ? 16 : 235;
+  const chroma = Buffer.alloc((W / 2) * (H / 2) * 2, 128);
+  writeFileSync(file, Buffer.concat([Buffer.from(`YUV4MPEG2 W${W} H${H} F15:1 Ip A1:1 C420jpeg\nFRAME\n`), y, chroma]));
+}
+
+async function runPalette(p: Page, query: string): Promise<void> {
+  await p.keyboard.press(`${MOD}+Shift+K`);
+  await p.locator(".fp-palette-input").fill(query);
+  await p.keyboard.press("Enter");
+}
+
+const linkHint = (p: Page) => p.locator("#fp-link-hint");
+
+async function phaseLink(): Promise<void> {
+  console.log("\nPhase 5 — link a device from inside the app (paste link, scan QR code)");
+  const A = await newContext();
+  const B = await newContext();
+  let a!: Page;
+  let url = "";
+  let camBrowser: Browser | null = null;
+
+  await scenario("device A: docs + device link; the first-run hint is gone once sync is on", async () => {
+    a = await openApp(A);
+    await until(() => linkHint(a).isVisible(), "first-run 'Link it' hint on a fresh device");
+    await newDoc(a, "Linked alpha", "LINK-MARKER-ALPHA");
+    await newDoc(a, "Linked beta", "LINK-MARKER-BETA");
+    await until(async () => !(await linkHint(a).isVisible()), "hint hidden once the device has its own docs");
+    url = await pairingUrl(a);
+    await waitSynced(a);
+    // Show link area explains the iPhone limitation.
+    await openSyncSettings(a);
+    const sec = a.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
+    assert((await sec.locator(".fp-linkdev-roles").innerText()).includes("On the new device (or the installed app)"), "role copy");
+    await sec.locator("button:has-text('Show link')").click();
+    assert((await sec.locator(".fp-ios-note").innerText()).includes("Home Screen app can't open links"), "iPhone note");
+    await a.keyboard.press("Escape");
+  });
+
+  await scenario("Paste link with the current vault's own link: 'already linked', nothing changes", async () => {
+    await runPalette(a, "link this device");
+    await a.locator(".fp-linkdev-dialog button:has-text('Paste link')").click();
+    await a.locator(".fp-paste-input").fill(url);
+    await a.locator(".fp-paste-dialog button:has-text('Continue')").click();
+    await until(async () => (await a.locator(".fp-paste-dialog [role=alert]").innerText()).includes("already linked to that vault"), "already-linked message");
+    await a.keyboard.press("Escape");
+    eq(await a.locator(".fp-pair-dialog").count(), 0, "no pairing prompt");
+  });
+
+  await scenario("device B: Settings → Paste link (garbage → inline error; Paste button) → confirm → B converges", async () => {
+    const b = await openApp(B);
+    await until(() => linkHint(b).isVisible(), "first-run hint on B");
+    await openSyncSettings(b);
+    const sec = b.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
+    await sec.locator("button:has-text('Link a device…')").click();
+    await sec.locator("button:has-text('Paste link')").click();
+    const dlg = b.locator(".fp-paste-dialog");
+    await dlg.waitFor();
+    await b.locator(".fp-paste-input").fill("definitely not a link");
+    await b.keyboard.press("Enter");
+    await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("isn't a Foxpad device link"), "garbage rejected");
+    eq(await b.locator(".fp-paste-input").getAttribute("aria-invalid"), "true", "aria-invalid");
+    await b.locator(".fp-paste-input").fill(url.replace(/.{6}$/, ""));
+    await b.keyboard.press("Enter");
+    await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("incomplete or damaged"), "truncated key rejected");
+    // The Paste button reads the clipboard.
+    await b.evaluate((u) => navigator.clipboard.writeText(`  ${u}\n`), url);
+    await dlg.locator("button:has-text('Paste')").first().click();
+    await until(async () => (await b.locator(".fp-paste-input").inputValue()) === url, "pasted from clipboard");
+    assertNoSync(B, "device B before confirming");
+    await dlg.locator("button:has-text('Continue')").click();
+    const pair = b.locator(".fp-pair-dialog");
+    await pair.waitFor({ timeout: 10_000 });
+    eq(await pair.locator(".fp-fingerprint").innerText(), fingerprintA, "fingerprint matches A");
+    eq(await b.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
+    assert((await pair.innerText()).includes("Only continue if you created this link yourself"), "warning");
+    await shot(b, "50-paste-link-confirm");
+    await Promise.all([b.waitForEvent("load", { timeout: 15_000 }), pair.locator("button:has-text('Link this device')").click()]);
+    await b.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
+    await until(async () => (await docSet(b)) === (await docSet(a)), "B has A's docs", 20_000);
+    await waitSynced(a, b);
+    eq(await linkHint(b).isVisible(), false, "hint hidden after linking");
+    await openDocByTitle(b, "Linked beta");
+    eq((await editorText(b)).trim(), "LINK-MARKER-BETA", "content on B");
+  });
+
+  await scenario("device C (fake camera showing A's QR): hint → Link it → Scan QR code → confirm → C converges", async () => {
+    const y4m = join(work, "pair-qr.y4m");
+    await qrY4m(url, y4m);
+    camBrowser = await chromium.launch({
+      executablePath: CHROME,
+      headless: !process.env.HEADFUL,
+      args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${y4m}`],
+    });
+    const C = await camBrowser.newContext();
+    await C.grantPermissions(["camera"], { origin: BASE });
+    C.on("page", watchPage);
+    const c = await C.newPage();
+    const chunks: string[] = [];
+    c.on("request", (r) => /\/assets\/(qr-scan|decode)-/.test(r.url()) && chunks.push(r.url()));
+    await openApp(C);
+    eq(chunks.length, 0, "scanner chunks not loaded at startup");
+    await until(() => linkHint(c).isVisible(), "first-run hint on C");
+    await linkHint(c).locator("button").click();
+    await c.locator(".fp-linkdev-dialog button:has-text('Scan QR code')").click();
+    await c.locator(".fp-scan-dialog video").waitFor();
+    eq(await c.locator(".fp-scan-dialog video").getAttribute("playsinline"), "", "video is playsinline");
+    const pair = c.locator(".fp-pair-dialog");
+    await pair.waitFor({ timeout: 15_000 });
+    eq(await c.locator(".fp-scan-dialog").count(), 0, "scanner closed");
+    // Linux Chrome has no BarcodeDetector: this exercised the lazily loaded JS decoder (the iOS Safari path).
+    if (!(await c.evaluate(() => "BarcodeDetector" in window))) assert(chunks.some((u) => u.includes("/decode-")), "decoder chunk loaded on demand");
+    // The camera was released when the scanner closed.
+    eq(await c.evaluate(() => [...document.querySelectorAll("video")].filter((v) => v.srcObject).length), 0, "no live video");
+    eq(await pair.locator(".fp-fingerprint").innerText(), fingerprintA, "fingerprint matches A");
+    eq(await c.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
+    await shot(c, "51-scan-confirm");
+    await Promise.all([c.waitForEvent("load", { timeout: 15_000 }), pair.locator("button:has-text('Link this device')").click()]);
+    await c.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
+    await until(async () => (await docSet(c)) === (await docSet(a)), "C has A's docs", 20_000);
+    await waitSynced(c);
+    await C.close();
+  });
+
+  await scenario("camera denied: clear message, Paste link fallback", async () => {
+    const D = await newContext();
+    await D.addInitScript(() => {
+      Object.defineProperty(navigator.mediaDevices ?? {}, "getUserMedia", {
+        configurable: true,
+        value: () => Promise.reject(new DOMException("Permission denied", "NotAllowedError")),
+      });
+    });
+    const d = await openApp(D);
+    await runPalette(d, "link this device");
+    await d.locator(".fp-linkdev-dialog button:has-text('Scan QR code')").click();
+    const scan = d.locator(".fp-scan-dialog");
+    await until(async () => (await scan.locator(".fp-scan-msg").innerText()).includes("isn't allowed to use the camera"), "denied message");
+    eq(await scan.locator(".fp-scan-frame").isVisible(), false, "no camera preview");
+    await scan.locator("button:has-text('Paste link instead')").click();
+    await d.locator(".fp-paste-dialog").waitFor();
+    eq(await d.evaluate(() => document.activeElement?.classList.contains("fp-paste-input")), true, "link field focused");
+    await d.keyboard.press("Escape");
+    assertNoSync(D, "device D");
+    await D.close();
+  });
+
+  await (camBrowser as Browser | null)?.close().catch(() => {});
+  await A.close();
+  await B.close();
+}
+
 /* ------------------------------------------------------------------ main */
 
-const phases: Record<string, () => Promise<void>> = { phase1, phase2, phase3, phase4 };
+const phases: Record<string, () => Promise<void>> = { phase1, phase2, phase3, phase4, phase5: phaseLink };
 const wanted = process.argv.slice(2).filter((a) => a in phases);
 
 try {
