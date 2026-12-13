@@ -1,0 +1,143 @@
+/* Private-link viewer (served under CSP style-src 'self'). */
+:root {
+  color-scheme: light dark;
+  --fg: #1f2328;
+  --bg: #fff;
+  --muted: #59636e;
+  --border: #d1d9e0;
+  --code: #f6f8fa;
+  --link: #0969da;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6edf3;
+    --bg: #0d1117;
+    --muted: #9198a1;
+    --border: #3d444d;
+    --code: #161b22;
+    --link: #4493f8;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+html {
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 17px/1.7 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.fpv-main {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 2rem;
+  overflow-wrap: break-word;
+}
+.fpv-message {
+  text-align: center;
+  padding-top: 18vh;
+}
+.fpv-status {
+  color: var(--muted);
+}
+.fpv-footer {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 1rem 1.25rem 3rem;
+  color: var(--muted);
+  font-size: 0.8em;
+  border-top: 1px solid var(--border);
+}
+.fpv-doc h1,
+.fpv-doc h2,
+.fpv-doc h3,
+.fpv-doc h4,
+.fpv-doc h5,
+.fpv-doc h6 {
+  line-height: 1.25;
+  margin: 1.6em 0 0.6em;
+}
+.fpv-doc > :first-child {
+  margin-top: 0;
+}
+.fpv-doc h1 {
+  font-size: 2em;
+}
+.fpv-doc h2 {
+  font-size: 1.5em;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.3em;
+}
+.fpv-doc h3 {
+  font-size: 1.25em;
+}
+a {
+  color: var(--link);
+}
+.fpv-doc img {
+  max-width: 100%;
+  height: auto;
+}
+.fpv-doc code,
+.fpv-doc pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+}
+.fpv-doc code {
+  background: var(--code);
+  padding: 0.15em 0.35em;
+  border-radius: 4px;
+}
+.fpv-doc pre {
+  background: var(--code);
+  padding: 1em;
+  border-radius: 6px;
+  overflow: auto;
+  line-height: 1.45;
+}
+.fpv-doc pre code {
+  background: none;
+  padding: 0;
+}
+.fpv-doc blockquote {
+  margin: 1em 0;
+  padding: 0 1em;
+  color: var(--muted);
+  border-left: 0.25em solid var(--border);
+}
+.fpv-doc table {
+  border-collapse: collapse;
+  display: block;
+  overflow: auto;
+  margin: 1em 0;
+}
+.fpv-doc th,
+.fpv-doc td {
+  border: 1px solid var(--border);
+  padding: 0.4em 0.8em;
+}
+.fpv-doc th {
+  background: var(--code);
+}
+.fpv-doc hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 2em 0;
+}
+.fpv-doc ul.contains-task-list,
+.fpv-doc ol.contains-task-list {
+  list-style: none;
+  padding-left: 1.4em;
+}
+.fpv-doc .task-list-item-checkbox {
+  margin: 0 0.45em 0 -1.4em;
+  vertical-align: middle;
+}
+@media print {
+  .fpv-footer {
+    display: none;
+  }
+}

@@ -1,0 +1,82 @@
+/* Print / "Save as PDF": only the document (title + body), black on white. */
+@media print {
+  @page { margin: 18mm 16mm 20mm; }
+
+  :root,
+  :root[data-theme="dark"] {
+    color-scheme: light;
+    --fp-bg: #ffffff;
+    --fp-fg: #000000;
+    --fp-muted: #444444;
+    --fp-border: #bbbbbb;
+    --fp-accent: #000000;
+    --fp-code-bg: #f2f2f2;
+  }
+
+  html,
+  body { height: auto; background: #ffffff !important; color: #000000 !important; }
+  body { font-size: 11pt; }
+
+  .fp-sidebar,
+  .fp-scrim,
+  .fp-topbar,
+  .fp-title,
+  .fp-empty,
+  .fp-loading,
+  .fp-toasts,
+  .fp-drop-hint,
+  .fp-menu,
+  .fp-palette-backdrop,
+  .fp-dialog-backdrop,
+  .fp-link-popover { display: none !important; }
+
+  .fp-app,
+  .fp-main,
+  .fp-scroll { display: block; height: auto; overflow: visible; }
+  .fp-page { max-width: none; margin: 0; padding: 0; }
+
+  .fp-print-title {
+    display: block;
+    margin: 0 0 14pt;
+    font: 700 22pt/1.2 var(--fp-font-doc);
+    color: #000000;
+  }
+
+  .fp-editor { font-size: 11.5pt; }
+  .ProseMirror { min-height: 0; padding-bottom: 0; color: #000000; }
+  .ProseMirror-gapcursor,
+  .column-resize-handle { display: none !important; }
+
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; color: #000000 !important; }
+  p, li, blockquote { orphans: 3; widows: 3; }
+  pre,
+  table,
+  tr,
+  blockquote,
+  .fp-task-item,
+  img { break-inside: avoid; page-break-inside: avoid; }
+  .fp-editor-content pre { white-space: pre-wrap; word-break: break-word; border-color: #bbbbbb; }
+  .fp-editor-content pre[data-language]::after { display: none; }
+  .fp-editor-content .tableWrapper { overflow: visible; }
+  .fp-editor-content th { background: #eeeeee !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .fp-editor-content blockquote { color: #333333; border-left-color: #999999; }
+
+  /* Links: black, with the URL spelled out for external targets. */
+  .fp-editor-content a { color: #000000; text-decoration: underline; }
+  .fp-editor-content a[href^="http"]::after,
+  .fp-editor-content a[href^="mailto:"]::after {
+    content: " (" attr(href) ")";
+    font-size: 0.85em;
+    color: #444444;
+    word-break: break-all;
+  }
+
+  /* Checkboxes stay visible and legible. */
+  .fp-task-checkbox input {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+    accent-color: #000000;
+    opacity: 1;
+  }
+  .fp-task-item.fp-checked > .fp-task-content > p { color: #444444; }
+}

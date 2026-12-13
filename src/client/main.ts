@@ -1,0 +1,755 @@
+/**
+ * Foxpad app shell bootstrap: storage + keys + sync, editor/toolbar/sidebar/palette wiring, theme, shortcuts.
+ */
+import "./styles/editor.css";
+import "./styles/main.css";
+import "./styles/print.css";
+
+import type * as Y from "yjs";
+import { fromBase64Url, toBase64Url } from "../shared/base64";
+import { syncPath } from "../shared/protocol";
+import type { FontChoice, Theme } from "./app-context";
+import { deriveVaultKeys, generateVaultKey } from "./crypto/e2ee";
+import { createEditor, type EditorHandle } from "./editor/index";
+import { createToolbar } from "./editor/toolbar";
+import {
+  downloadMarkdown,
+  installMarkdownDrop,
+  markdownIntoYDoc,
+  pickMarkdownFiles,
+  titleFromMarkdown,
+  yDocToMarkdown,
+} from "./io/markdown-io";
+import { FoxpadDB } from "./storage/idb";
+import { Vault } from "./storage/vault";
+import { SyncClient } from "./sync/client";
+import type { SyncStatus, SyncStatusSource } from "./app-context";
+import type { MetaRecord } from "./storage/idb";
+import type { TabLink, VaultWire } from "./storage/vault";
+import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type VaultChange } from "./tabs";
+import { choiceDialog } from "./ui/dialog";
+import { createPalette, registerCommand } from "./ui/palette";
+import { DocTextCache, MOD, createToaster, isMac, type Shell } from "./ui/shell";
+import { createSidebar, createSyncStatus } from "./ui/sidebar";
+import { WELCOME_MD, WELCOME_TITLE, isUntouchedWelcome } from "./welcome";
+
+const UNTITLED = "Untitled";
+/** Settings / pairing / publishing / zip / QR are loaded on demand to keep the startup bundle small. */
+const loadSettings = () => import("./ui/settings");
+const MOBILE = "(max-width: 759px)";
+const THEME_COLORS = { light: "#ffffff", dark: "#1c1b1a" };
+/** sessionStorage key: a device link pasted into an open tab survives exactly one reload. */
+const PAIR_STASH = "foxpad:pair";
+/** How long a new tab waits for the vault lock before booting as a follower (covers the reload hand-over). */
+const LOCK_WAIT_MS = 400;
+
+/* ---------------- device link capture (synchronous, before anything else) ---------------- */
+
+function takeSession(key: string): string | null {
+  try {
+    const v = sessionStorage.getItem(key);
+    if (v !== null) sessionStorage.removeItem(key);
+    return v;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads a `#pair=` fragment and strips it from the address bar immediately, so the vault key doesn't linger. */
+function capturePairHash(): string | null {
+  let hash = takeSession(PAIR_STASH);
+  if (/^#pair=/.test(location.hash)) {
+    hash = location.hash;
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  return hash;
+}
+
+const pairHash = capturePairHash();
+
+// A device link pasted into an already-open Foxpad tab is only a same-document hash change: strip it, keep it for
+// one boot and reload so the boot-time pairing flow runs.
+addEventListener("hashchange", () => {
+  if (!/^#pair=/.test(location.hash)) return;
+  const hash = location.hash;
+  history.replaceState(null, "", location.pathname + location.search);
+  try {
+    sessionStorage.setItem(PAIR_STASH, hash);
+  } catch {
+    /* private mode without storage: the link is lost; the user can open it again */
+  }
+  location.reload();
+});
+
+
+function $<T extends HTMLElement = HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`missing #${id}`);
+  return el as T;
+}
+
+/* ---------------- service worker ---------------- */
+
+function registerServiceWorker(toast: Shell["toast"]): void {
+  if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController) toast("Foxpad was updated.", { action: { label: "Reload", run: () => location.reload() } });
+  });
+  addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => console.warn("SW registration failed", err));
+  });
+}
+
+/* ---------------- appearance ---------------- */
+
+const root = document.documentElement;
+
+function applyTheme(t: Theme): void {
+  if (t === "system") delete root.dataset.theme;
+  else root.dataset.theme = t;
+  for (const m of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
+    const scheme = m.media.includes("dark") ? "dark" : "light";
+    m.content = THEME_COLORS[t === "system" ? scheme : t];
+  }
+}
+
+function applyFont(f: FontChoice): void {
+  root.dataset.font = f;
+}
+
+/* ---------------- tabs: one leader, any number of followers ---------------- */
+
+/** Sync status as shown by the UI: the leader's SyncClient, relayed to followers. */
+class StatusHub implements SyncStatusSource {
+  private _status: SyncStatus = "local";
+  private readonly listeners = new Set<(s: SyncStatus) => void>();
+  get status(): SyncStatus {
+    return this._status;
+  }
+  onStatus(cb: (s: SyncStatus) => void): () => void {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+  set(s: SyncStatus): void {
+    if (s === this._status) return;
+    this._status = s;
+    for (const cb of [...this.listeners]) cb(s);
+  }
+}
+
+type Role = "solo" | "leader" | "follower";
+
+/**
+ * Every tab queues for the vault Web Lock and keeps waiting. The holder is the leader: the only tab that writes to
+ * IndexedDB and runs sync. Other tabs are fully usable followers (see Vault). When the leader goes away the lock
+ * passes to the next queued tab, which promotes itself. Without Web Locks/BroadcastChannel: single-tab mode.
+ */
+async function electLeader(): Promise<{ role: Role; becameLeader: Promise<void> }> {
+  if (typeof navigator === "undefined" || !navigator.locks || !tabChannel()) {
+    return { role: "solo", becameLeader: Promise.resolve() };
+  }
+  let granted!: () => void;
+  const becameLeader = new Promise<void>((r) => (granted = r));
+  navigator.locks
+    .request(LOCK_NAME, () => {
+      granted();
+      return new Promise<void>(() => {}); // held for the tab's lifetime
+    })
+    .catch((err) => console.warn("[foxpad] vault lock request failed", err));
+  // A short wait covers a reload (the previous page releases the lock while unloading).
+  const now = await Promise.race([becameLeader.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), LOCK_WAIT_MS))]);
+  return { role: now ? "leader" : "follower", becameLeader };
+}
+
+function vaultTabLink(channel: BroadcastChannel): TabLink {
+  const VAULT_MSGS = new Set(["upd", "need", "state", "leader"]);
+  return {
+    post: (msg) => channel.postMessage(msg),
+    subscribe(cb) {
+      const h = (e: MessageEvent<TabMessage>) => {
+        if (e.data && VAULT_MSGS.has(e.data.t)) cb(e.data as VaultWire);
+      };
+      channel.addEventListener("message", h);
+      return () => channel.removeEventListener("message", h);
+    },
+  };
+}
+
+async function start(): Promise<void> {
+  const toast = createToaster($("fp-toasts"));
+  registerServiceWorker(toast);
+  const channel = tabChannel();
+  // A vault-key change (pairing, replace, switch back) was done by the leader: every tab starts over.
+  channel?.addEventListener("message", (e: MessageEvent<TabMessage>) => {
+    if (e.data?.t === "vault-changed") location.reload();
+  });
+  const { role, becameLeader } = await electLeader();
+  await boot(toast, pairHash, role, becameLeader);
+}
+
+/* ---------------- boot ---------------- */
+
+async function boot(
+  toast: ReturnType<typeof createToaster>,
+  pairHash: string | null,
+  initialRole: Role,
+  becameLeader: Promise<void>,
+): Promise<void> {
+  let role = initialRole;
+  root.dataset.tabRole = role; // informational (tests, debugging)
+  const channel = role === "solo" ? null : tabChannel();
+  const db = await FoxpadDB.open();
+
+  // Atomic: two tabs racing on first launch end up with the same key.
+  const candidateKey = toBase64Url(generateVaultKey());
+  const storedKey = await db.ensureVaultKey(candidateKey);
+  /** True only on this device's very first launch (this tab created the vault key). */
+  const freshDevice = storedKey === candidateKey;
+  let meta = await db.getMeta();
+  applyTheme(meta.theme ?? "system");
+  applyFont(meta.font ?? "sans");
+
+  const vaultKey = fromBase64Url(storedKey);
+  const keys = await deriveVaultKeys(vaultKey);
+  const vault = await Vault.open(db, {
+    initDocFromMarkdown: (ydoc, md) => markdownIntoYDoc(md, ydoc),
+    role,
+    tabs: channel ? vaultTabLink(channel) : undefined,
+  });
+  const syncStatus = new StatusHub();
+  let sync: SyncClient | null = null;
+  let stopped = false;
+
+  /** Leader-only work: storage error toasts, sync, answering followers. */
+  function becomeLeaderDuties(): void {
+    let lastStorageToast = 0;
+    vault.onError(() => {
+      if (Date.now() - lastStorageToast < 30_000) return;
+      lastStorageToast = Date.now();
+      toast("Couldn't save to this device's storage. Keep this tab open; Foxpad will keep retrying.", { timeout: 10_000 });
+    });
+    const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${syncPath(keys.vaultId)}`;
+    sync = new SyncClient({ vault, keys, url: wsUrl });
+    sync.onStatus((s) => {
+      syncStatus.set(s);
+      channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
+    });
+    sync.start();
+    syncStatus.set(sync.status);
+    channel?.postMessage({ t: "status", status: sync.status } satisfies TabMessage);
+  }
+
+  channel?.addEventListener("message", (e: MessageEvent<TabMessage>) => {
+    const m = e.data;
+    if (!m || stopped) return;
+    if (role === "leader") {
+      if (m.t === "hello") channel.postMessage({ t: "status", status: syncStatus.status } satisfies TabMessage);
+      else if (m.t === "meta") void db.setMeta(m.patch).catch((err) => console.warn("[foxpad] meta write failed", err));
+      else if (m.t === "vault-op") void executeVaultChange(m.op);
+    } else if (role === "follower" && m.t === "status") {
+      syncStatus.set(m.status);
+    }
+  });
+
+  if (role === "follower") {
+    channel?.postMessage({ t: "hello" } satisfies TabMessage);
+    void becameLeader.then(async () => {
+      if (stopped) return;
+      await vault.promote();
+      role = "leader";
+      root.dataset.tabRole = role;
+      becomeLeaderDuties();
+    });
+  } else {
+    becomeLeaderDuties();
+  }
+
+  /** Meta (preferences) writes: only the leader writes to IndexedDB. */
+  function writeMeta(patch: Partial<MetaRecord>): void {
+    if (role === "follower") channel?.postMessage({ t: "meta", patch } satisfies TabMessage);
+    else void db.setMeta(patch).catch((err) => console.warn("[foxpad] meta write failed", err));
+  }
+
+  /** Leader: switch this device's vault key, then make every tab reload. */
+  async function executeVaultChange(op: VaultChange): Promise<void> {
+    if (stopped) return;
+    stopped = true;
+    sync?.stop();
+    try {
+      await (await loadSettings()).applyVaultChange({ db, vault }, op);
+    } catch (err) {
+      console.error(err);
+      toast("Couldn't switch vaults.");
+    }
+    announceVaultChanged();
+    location.reload();
+    await new Promise<never>(() => {}); // the page is going away: don't continue booting on a closed vault
+  }
+
+  /** Vault-key changes run in the leader tab (followers forward the request; all tabs reload afterwards). */
+  async function changeVault(op: VaultChange): Promise<void> {
+    if (role !== "follower") return executeVaultChange(op);
+    channel?.postMessage({ t: "vault-op", op } satisfies TabMessage);
+    await new Promise((r) => setTimeout(r, 10_000));
+    toast("Couldn't reach the Foxpad tab that manages this device's storage. Close other Foxpad tabs and try again.");
+  }
+
+  /* ---------- DOM ---------- */
+  const app = $("fp-app");
+  const sidebarEl = $("fp-sidebar");
+  const scrim = $("fp-scrim");
+  const toggleBtn = $("fp-sidebar-toggle");
+  const page = $("fp-page");
+  const scroller = $("fp-scroll");
+  const titleEl = $<HTMLTextAreaElement>("fp-title");
+  const printTitle = $("fp-print-title");
+  const editorMount = $("fp-editor");
+  const emptyEl = $("fp-empty");
+  const emptyText = $("fp-empty-text");
+
+  /* ---------- open-doc bookkeeping ---------- */
+  // Y.Docs are refcounted so exporting a doc never closes the one under the editor.
+  const refs = new Map<string, number>();
+  async function acquire(id: string): Promise<Y.Doc> {
+    refs.set(id, (refs.get(id) ?? 0) + 1);
+    try {
+      return await vault.openDoc(id);
+    } catch (e) {
+      release(id);
+      throw e;
+    }
+  }
+  function release(id: string): void {
+    const n = (refs.get(id) ?? 1) - 1;
+    if (n > 0) refs.set(id, n);
+    else {
+      refs.delete(id);
+      vault.closeDoc(id);
+    }
+  }
+
+  let current: { id: string; ydoc: Y.Doc; editor: EditorHandle } | null = null;
+  let openChain: Promise<void> = Promise.resolve();
+  /** Titles we derived automatically (in memory): while meta.title equals this, keep deriving. */
+  const autoTitles = new Map<string, string>();
+  const texts = new DocTextCache(vault, (id) => id === current?.id);
+
+  function derivedTitle(): string {
+    const doc = current?.editor.view.state.doc;
+    if (!doc) return UNTITLED;
+    for (let i = 0; i < doc.childCount; i++) {
+      const t = doc.child(i).textContent.replace(/\s+/g, " ").trim();
+      if (t) return t.length > 120 ? t.slice(0, 117).trimEnd() + "…" : t;
+    }
+    return UNTITLED;
+  }
+
+  function autosizeTitle(): void {
+    titleEl.style.height = "auto";
+    titleEl.style.height = `${titleEl.scrollHeight}px`;
+  }
+
+  function showTitle(title: string): void {
+    const shown = title === UNTITLED ? "" : title;
+    if (titleEl.value !== shown) titleEl.value = shown;
+    printTitle.textContent = title;
+    document.title = `${title} – Foxpad`;
+    autosizeTitle();
+  }
+
+  function showEmpty(text: string): void {
+    page.hidden = true;
+    emptyEl.hidden = false;
+    emptyText.textContent = text;
+    document.title = "Foxpad";
+  }
+
+  function closeCurrent(): void {
+    if (!current) return;
+    commitTitleNow();
+    const { id, editor } = current;
+    current = null;
+    editor.destroy();
+    editorMount.replaceChildren();
+    release(id);
+    toolbar.update();
+  }
+
+  async function doOpen(id: string, focus: boolean): Promise<void> {
+    const meta = vault.getMeta(id);
+    if (!meta || meta.deletedAt !== null) return;
+    if (current?.id === id) {
+      if (focus) current.editor.focus();
+      return;
+    }
+    const ydoc = await acquire(id);
+    closeCurrent();
+    const editor = createEditor(editorMount, ydoc, { onChange: scheduleAutoTitle });
+    current = { id, ydoc, editor };
+    emptyEl.hidden = true;
+    page.hidden = false;
+    showTitle(vault.getMeta(id)?.title ?? UNTITLED);
+    const t = vault.getMeta(id)?.title ?? UNTITLED;
+    if (t === UNTITLED || t === derivedTitle()) autoTitles.set(id, t);
+    scroller.scrollTop = 0;
+    toolbar.update();
+    sidebar?.render();
+    writeMeta({ activeDocId: id });
+    if (focus) editor.focus();
+  }
+
+  function openDoc(id: string, focus = false): Promise<void> {
+    const p = openChain.then(() => doOpen(id, focus));
+    openChain = p.catch((err) => {
+      console.error(err);
+      toast("Couldn't open that document.");
+    });
+    return p;
+  }
+
+  /** Called when the active doc disappears (deleted locally or remotely) or nothing is open. */
+  function openFallback(): void {
+    openChain = openChain.then(async () => {
+      if (current) {
+        const m = vault.getMeta(current.id);
+        if (m && m.deletedAt === null) return;
+        closeCurrent();
+      }
+      const next = vault.listDocs()[0];
+      if (next) await doOpen(next.id, false);
+      else showEmpty("No documents. Create one to start writing.");
+    }).catch(console.error);
+  }
+
+  /* ---------- titles ---------- */
+  let autoTimer = 0;
+  function scheduleAutoTitle(): void {
+    clearTimeout(autoTimer);
+    autoTimer = window.setTimeout(() => {
+      if (!current) return;
+      const id = current.id;
+      const meta = vault.getMeta(id);
+      if (!meta) return;
+      const auto = autoTitles.get(id);
+      if (meta.title !== UNTITLED && meta.title !== auto) return;
+      if (document.activeElement === titleEl && titleDirty) return;
+      const t = derivedTitle();
+      autoTitles.set(id, t);
+      if (t !== meta.title) vault.updateMeta(id, { title: t });
+      if (document.activeElement !== titleEl) showTitle(t);
+    }, 700);
+  }
+
+  let titleTimer = 0;
+  let titleDirty = false;
+  function commitTitleNow(): void {
+    clearTimeout(titleTimer);
+    if (!titleDirty || !current) return;
+    titleDirty = false;
+    const id = current.id;
+    const title = titleEl.value.replace(/\s+/g, " ").trim() || UNTITLED;
+    if (title !== UNTITLED) autoTitles.delete(id);
+    if (vault.getMeta(id)?.title !== title) vault.updateMeta(id, { title });
+    printTitle.textContent = title;
+    document.title = `${title} – Foxpad`;
+  }
+  titleEl.addEventListener("input", () => {
+    if (current) autoTitles.delete(current.id);
+    titleDirty = true;
+    autosizeTitle();
+    clearTimeout(titleTimer);
+    titleTimer = window.setTimeout(commitTitleNow, 500);
+  });
+  titleEl.addEventListener("blur", () => {
+    commitTitleNow();
+    if (current && vault.getMeta(current.id)?.title === UNTITLED) scheduleAutoTitle();
+  });
+  titleEl.addEventListener("keydown", (e) => {
+    const atEnd = titleEl.selectionStart === titleEl.value.length;
+    if (e.key === "Enter" || (e.key === "ArrowDown" && atEnd)) {
+      e.preventDefault();
+      commitTitleNow();
+      current?.editor.focus();
+    }
+  });
+  addEventListener("resize", autosizeTitle);
+
+  /* ---------- sidebar visibility ---------- */
+  const mobile = matchMedia(MOBILE);
+  let collapsed = !!meta.sidebarCollapsed;
+  let drawerOpen = false;
+  function syncSidebar(): void {
+    const visible = mobile.matches ? drawerOpen : !collapsed;
+    app.classList.toggle("fp-sidebar-collapsed", collapsed);
+    app.classList.toggle("fp-drawer-open", drawerOpen);
+    sidebarEl.inert = !visible;
+    scrim.hidden = !(mobile.matches && drawerOpen);
+    toggleBtn.setAttribute("aria-expanded", String(visible));
+    toggleBtn.title = `${visible ? "Hide" : "Show"} sidebar (${MOD}\\)`;
+  }
+  mobile.addEventListener("change", () => {
+    drawerOpen = false;
+    syncSidebar();
+  });
+  scrim.addEventListener("click", () => toggleSidebar(false));
+  toggleBtn.addEventListener("click", () => toggleSidebar());
+
+  function toggleSidebar(force?: boolean): void {
+    if (mobile.matches) {
+      drawerOpen = force ?? !drawerOpen;
+      syncSidebar();
+      if (drawerOpen) sidebarEl.querySelector<HTMLElement>(".fp-doc-active .fp-doc-open, .fp-sb-new")?.focus();
+      return;
+    }
+    const next = !(force ?? collapsed);
+    if (next === collapsed) return;
+    collapsed = next;
+    syncSidebar();
+    writeMeta({ sidebarCollapsed: collapsed });
+  }
+
+  /* ---------- shell ---------- */
+  let sidebar: ReturnType<typeof createSidebar> | null = null;
+  const toolbar = createToolbar($("fp-toolbar"), () => current?.editor.view ?? null);
+
+  async function docMarkdown(id: string): Promise<string> {
+    const ydoc = await acquire(id);
+    try {
+      return yDocToMarkdown(ydoc);
+    } finally {
+      release(id);
+    }
+  }
+
+  const onLoadError = (err: unknown) => {
+    console.error(err);
+    toast("Couldn't load that panel. Check your connection and try again.");
+  };
+
+  const shell: Shell = {
+    db,
+    vault,
+    keys,
+    vaultKey,
+    sync: syncStatus,
+    changeVault,
+    texts,
+    activeDocId: () => current?.id ?? null,
+    openDoc: (id) => openDoc(id, true),
+    docMarkdown,
+    setTheme(t) {
+      applyTheme(t);
+      writeMeta({ theme: t });
+    },
+    setFont(f) {
+      applyFont(f);
+      writeMeta({ font: f });
+    },
+    toast,
+    async newDoc() {
+      const id = await vault.createDoc();
+      autoTitles.set(id, UNTITLED);
+      await openDoc(id, true);
+      if (mobile.matches) toggleSidebar(false);
+    },
+    async importMarkdown(files) {
+      files ??= await pickMarkdownFiles();
+      if (!files.length) return;
+      let last: string | null = null;
+      let count = 0;
+      for (const f of files) {
+        try {
+          const md = await f.text();
+          const id = await vault.createDoc({ title: titleFromMarkdown(md, f.name), markdown: md });
+          if (!refs.has(id)) vault.closeDoc(id);
+          last = id;
+          count++;
+        } catch (err) {
+          console.error(err);
+          toast(`Couldn't import ${f.name}.`);
+        }
+      }
+      if (last) {
+        await openDoc(last, false);
+        toast(count === 1 ? "Imported 1 document." : `Imported ${count} documents.`);
+      }
+    },
+    async exportDoc(id) {
+      const title = vault.getMeta(id)?.title ?? UNTITLED;
+      downloadMarkdown(title, await docMarkdown(id));
+    },
+    renameDoc(id, title) {
+      const clean = title.replace(/\s+/g, " ").trim() || UNTITLED;
+      autoTitles.delete(id);
+      vault.updateMeta(id, { title: clean });
+      if (current?.id === id) showTitle(clean);
+    },
+    deleteDoc(id) {
+      void (async () => {
+        const meta = vault.getMeta(id);
+        if (!meta || meta.deletedAt !== null) return;
+        const title = meta.title;
+        // A trashed doc would otherwise stay reachable at its published link.
+        let unpublish = false;
+        if (meta.publishedSlug) {
+          const choice = await choiceDialog<"yes" | "no">({
+            title: "Unpublish it too?",
+            message: `“${title}” is published. Unpublish it too, so its link stops working?`,
+            choices: [
+              { value: "no", label: "Keep published" },
+              { value: "yes", label: "Unpublish", variant: "primary" },
+            ],
+            defaultValue: "yes",
+          });
+          if (choice === null) return; // dismissed: don't delete either
+          unpublish = choice === "yes";
+        }
+        if (stopped) return;
+        vault.deleteDoc(id);
+        toast(`Moved “${title}” to trash.`, {
+          action: {
+            label: "Undo",
+            run: () => {
+              vault.restoreDoc(id);
+              void openDoc(id, false);
+            },
+          },
+        });
+        if (unpublish) {
+          try {
+            const { unpublishDoc } = await import("./io/publish");
+            await unpublishDoc(shell, id);
+          } catch (err) {
+            console.warn("[foxpad] unpublish failed", err);
+            toast(`Couldn't unpublish “${title}”: ${(err as Error)?.message || "unknown error"}`, {
+              action: { label: "Publishing…", run: () => shell.openPublish(id) },
+            });
+          }
+        }
+      })();
+    },
+    restoreDoc(id) {
+      vault.restoreDoc(id);
+      toast(`Restored “${vault.getMeta(id)?.title ?? UNTITLED}”.`, { action: { label: "Open", run: () => void openDoc(id, true) } });
+    },
+    toggleSidebar,
+    toggleTheme() {
+      const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+      shell.setTheme(dark ? "light" : "dark");
+    },
+    openSettings: () => void loadSettings().then((m) => m.openSettings(shell), onLoadError),
+    openPublish: (id) => void loadSettings().then((m) => m.openPublishDialog(shell, id), onLoadError),
+    openPalette: () => palette.open(),
+    print() {
+      commitTitleNow();
+      window.print();
+    },
+  };
+
+  const palette = createPalette(shell);
+  sidebar = createSidebar(sidebarEl, shell);
+  createSyncStatus($("fp-status"), syncStatus);
+  syncSidebar();
+  $("fp-empty-new").addEventListener("click", () => void shell.newDoc());
+
+  /* ---------- palette commands ---------- */
+  const hasDoc = () => !!current;
+  registerCommand({ id: "new", title: "New document", keywords: "create add", run: () => shell.newDoc() });
+  registerCommand({ id: "sidebar", title: "Toggle sidebar", shortcut: `${MOD}\\`, run: () => toggleSidebar() });
+  registerCommand({ id: "theme", title: "Toggle dark / light theme", keywords: "appearance mode", run: () => shell.toggleTheme() });
+  registerCommand({ id: "search", title: "Search documents in sidebar", keywords: "find filter", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
+  registerCommand({ id: "import", title: "Import Markdown files…", keywords: "open upload md", run: () => shell.importMarkdown() });
+  registerCommand({ id: "export", title: "Export current document as .md", keywords: "download markdown save", when: hasDoc, run: () => shell.exportDoc(current!.id) });
+  registerCommand({ id: "export-all", title: "Export all documents (.zip)…", keywords: "backup download", run: () => shell.openSettings() });
+  registerCommand({ id: "print", title: "Print / Save as PDF", keywords: "pdf", run: () => shell.print() });
+  registerCommand({ id: "publish", title: "Publish current document…", keywords: "share link", when: hasDoc, run: () => shell.openPublish(current!.id) });
+  registerCommand({ id: "rename", title: "Rename current document", keywords: "title", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
+  registerCommand({ id: "delete", title: "Move current document to trash", keywords: "delete remove", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
+  registerCommand({ id: "settings", title: "Settings", keywords: "preferences sync device link font theme", run: () => shell.openSettings() });
+
+  /* ---------- catalog changes (local + remote) ---------- */
+  let booted = false;
+  vault.onCatalogChange(() => {
+    if (!booted) return;
+    if (current) {
+      const m = vault.getMeta(current.id);
+      if (!m || m.deletedAt !== null) return openFallback();
+      if (document.activeElement !== titleEl && !titleDirty) showTitle(m.title);
+    } else if (vault.listDocs().length) {
+      openFallback();
+    }
+  });
+
+  /* ---------- keyboard ---------- */
+  window.addEventListener(
+    "keydown",
+    (e: KeyboardEvent) => {
+      if (stopped) return;
+      if (e.key === "Escape" && mobile.matches && drawerOpen && !document.querySelector(".fp-dialog-backdrop, .fp-palette-backdrop, .fp-menu")) {
+        toggleSidebar(false);
+        toggleBtn.focus();
+        return;
+      }
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod || e.altKey) return;
+      const key = e.key.toLowerCase();
+      const inEditor = !!(e.target as Element | null)?.closest?.(".ProseMirror");
+      if ((key === "k" && e.shiftKey) || (key === "p" && !e.shiftKey) || (key === "k" && !inEditor)) {
+        e.preventDefault();
+        e.stopPropagation();
+        palette.open();
+      } else if (e.key === "\\" || e.code === "Backslash") {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (key === "s" && !e.shiftKey) {
+        // Everything is saved continuously; just flush and swallow the browser's "Save page" dialog.
+        e.preventDefault();
+        commitTitleNow();
+        void vault.flush().then(() => toast("All changes are saved on this device."));
+      }
+    },
+    true,
+  );
+
+  /* ---------- drag & drop import ---------- */
+  installMarkdownDrop(document.body, (files) => void shell.importMarkdown(files));
+
+  /* ---------- device link ---------- */
+  if (pairHash) {
+    const res = await (await loadSettings()).askPairing({ vault, vaultKey, db }, pairHash);
+    if (typeof res === "object") {
+      showEmpty("Linking this device…");
+      await changeVault(res); // reloads every tab on success
+    } else if (res === "cancelled") {
+      toast("Device link cancelled. This device keeps its own documents.");
+    }
+  }
+
+  /* ---------- initial document ---------- */
+  document.getElementById("fp-loading")?.remove();
+  meta = await db.getMeta();
+  const docs = vault.listDocs();
+  const remembered = meta.activeDocId ? vault.getMeta(meta.activeDocId) : undefined;
+  // Only the writing tab creates the Welcome doc (a follower may simply not have heard from the leader yet).
+  const firstRun = role !== "follower" && freshDevice && !meta.syncedOnce && !meta.lastSeenSeq && vault.listDocs({ includeDeleted: true }).length === 0;
+  if (remembered && remembered.deletedAt === null) await openDoc(remembered.id);
+  else if (docs.length) await openDoc(docs[0].id);
+  else if (firstRun) {
+    const id = await vault.createDoc({ title: WELCOME_TITLE, markdown: WELCOME_MD });
+    await db.setMeta({ welcomeDocId: id });
+    if (!refs.has(id)) vault.closeDoc(id);
+    await openDoc(id);
+  } else {
+    showEmpty(meta.syncedOnce || meta.lastSeenSeq ? "No documents. Create one to start writing." : "Waiting for documents from your other device…");
+  }
+  // Catalog changes that arrived from sync while booting are handled now.
+  booted = true;
+  if (!current && vault.listDocs().length) openFallback();
+}
+
+start().catch((err) => {
+  console.error(err);
+  const el = document.getElementById("fp-loading");
+  if (el) el.textContent = `Foxpad couldn't start: ${err instanceof Error ? err.message : String(err)}`;
+});

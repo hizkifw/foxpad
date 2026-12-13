@@ -1,0 +1,21 @@
+// Test-only config: same bindings as /wrangler.jsonc, but assets point at a fixture dir so worker
+// tests don't depend on a client build.
+{
+  "name": "foxpad-test",
+  "main": "../../src/worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./assets",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/p/*", "/s/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "VAULT_SYNC", "class_name": "VaultSyncDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VaultSyncDO"] }],
+  // Lowered per-vault limits so tests can exercise them quickly (production uses the built-in defaults).
+  // No rate-limit bindings here: tests issue many requests from one IP.
+  "vars": { "VAULT_QUOTA_BYTES": "6291456", "VAULT_QUOTA_ROWS": "400", "AUTH_TIMEOUT_MS": "2000" },
+  "kv_namespaces": [{ "binding": "PUBLISHED", "id": "00000000000000000000000000000000" }]
+}

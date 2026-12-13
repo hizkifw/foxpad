@@ -1,0 +1,7 @@
+# Workers Static Assets response headers (also applied to the SPA fallback for unknown paths).
+# Worker-generated responses (/api/*, /p/*, /s/*) set their own headers in src/worker/.
+/*
+  X-Frame-Options: DENY
+  Content-Security-Policy: frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff

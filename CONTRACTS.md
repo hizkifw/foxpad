@@ -1,0 +1,152 @@
+# Foxpad module contracts
+
+Every module must export exactly these names/signatures (extra exports are fine). Agents working in parallel
+code against these contracts, not against each other's internals. Shared wire types live in
+`src/shared/protocol.ts`; base64url helpers in `src/shared/base64.ts`.
+
+Conventions: vanilla TS, no UI frameworks, Web Crypto only, ES modules, strict TS. Do not run `npm install`
+unless your brief says so (report needed deps instead). Don't edit files owned by another agent.
+
+## Editor — `src/client/editor/*` + `src/client/io/markdown-io.ts`
+
+```ts
+// schema.ts
+export const schema: Schema; // nodes: doc, paragraph, text, heading(level 1-6), blockquote, code_block(language),
+// horizontal_rule, hard_break, bullet_list, ordered_list(order), list_item, task_list, task_item(checked),
+// table, table_row, table_header, table_cell (prosemirror-tables tableNodes); marks: strong, em, strike, code, link(href,title)
+
+// markdown.ts
+export function parseMarkdown(md: string): PMNode;          // markdown-it (GFM tables, strikethrough, task lists)
+export function serializeMarkdown(doc: PMNode): string;     // GFM output; round-trip stable
+
+// index.ts
+export interface EditorHandle { view: EditorView; destroy(): void; focus(): void }
+/** Binds a ProseMirror view to ydoc.getXmlFragment("prosemirror") via y-prosemirror (ySyncPlugin + yUndoPlugin). */
+export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts?: { onChange?: () => void }): EditorHandle;
+
+// toolbar.ts
+/** Renders the minimal formatting toolbar into `mount`, tracking `view` state. Includes link popover & table controls. */
+export function createToolbar(mount: HTMLElement, getView: () => EditorView | null): { update(): void; destroy(): void };
+
+// io/markdown-io.ts
+export const FRAGMENT_NAME = "prosemirror";
+export function yDocToMarkdown(ydoc: Y.Doc): string;
+export function markdownIntoYDoc(md: string, ydoc: Y.Doc): void;        // replaces fragment contents
+export function titleFromMarkdown(md: string, fallbackName?: string): string; // first heading/line
+export function downloadMarkdown(filename: string, md: string): void;
+export function pickMarkdownFiles(): Promise<File[]>;                    // file picker (.md,.markdown,.txt)
+/** Window-level drag & drop of .md files; returns uninstall fn. */
+export function installMarkdownDrop(target: HTMLElement, onFiles: (files: File[]) => void): () => void;
+```
+
+## Crypto — `src/client/crypto/e2ee.ts`
+
+```ts
+export function generateVaultKey(): Uint8Array;                         // 32 random bytes
+export interface VaultKeys { vaultId: string; authToken: string; encKey: CryptoKey }
+/** HKDF-SHA-256, salt utf8("foxpad-v1"); info "vault-id"(16B b64url) / "auth-token"(32B b64url) / "enc-key"(AES-256-GCM, non-extractable). */
+export function deriveVaultKeys(vaultKey: Uint8Array): Promise<VaultKeys>;
+/** Envelope [0x01][iv 12B][ct+tag]; AAD utf8(`${vaultId}:${docId}`). */
+export function encryptUpdate(keys: VaultKeys, docId: string, plaintext: Uint8Array): Promise<Uint8Array>;
+export function decryptUpdate(keys: VaultKeys, docId: string, envelope: Uint8Array): Promise<Uint8Array>; // throws on tamper
+export function buildPairingUrl(origin: string, vaultKey: Uint8Array): string;   // `${origin}/#pair=<b64url>`
+export function parsePairingHash(hash: string): Uint8Array | null;               // accepts "#pair=..." ; validates 32 bytes
+export function sha256Base64Url(input: string | Uint8Array): Promise<string>;
+// Generic helpers (used by publishing)
+export function generateAesKey(): Promise<{ key: CryptoKey; raw: Uint8Array }>;
+export function importAesKey(raw: Uint8Array): Promise<CryptoKey>;
+export function sealEnvelope(key: CryptoKey, plaintext: Uint8Array, aad: Uint8Array): Promise<Uint8Array>;
+export function openEnvelope(key: CryptoKey, envelope: Uint8Array, aad: Uint8Array): Promise<Uint8Array>;
+export function randomToken(bytes?: number): string;                             // b64url, default 32 bytes
+```
+
+## Storage — `src/client/storage/idb.ts`, `src/client/storage/vault.ts`
+
+```ts
+// idb.ts  (database "foxpad-v1"; stores: meta (single record key "meta"), docs (keyPath docId), outbox (autoIncrement id, index docId))
+export interface MetaRecord {
+  vaultKey?: string;            // b64url; generated on first launch
+  lastSeenSeq: number;          // highest server seq applied
+  syncedOnce?: boolean;         // true after first full push of local state to the relay
+  theme?: "system" | "light" | "dark";
+  font?: "sans" | "serif" | "system";
+  activeDocId?: string;
+  sidebarCollapsed?: boolean;
+}
+export interface OutboxRecord { id: number; docId: string; update: Uint8Array }
+export class FoxpadDB {
+  static open(name?: string): Promise<FoxpadDB>;
+  getMeta(): Promise<MetaRecord>;
+  setMeta(patch: Partial<MetaRecord>): Promise<MetaRecord>;
+  getDocState(docId: string): Promise<Uint8Array | undefined>;
+  putDocState(docId: string, state: Uint8Array): Promise<void>;
+  deleteDocState(docId: string): Promise<void>;
+  listDocStateIds(): Promise<string[]>;
+  addOutbox(docId: string, update: Uint8Array): Promise<number>;
+  listOutbox(limit?: number): Promise<OutboxRecord[]>;
+  deleteOutbox(ids: number[]): Promise<void>;
+  clearOutbox(): Promise<void>;
+  clearAll(): Promise<void>;    // wipes docs + outbox + meta (used by "Replace local vault")
+  close(): void;
+}
+
+// vault.ts
+export const CATALOG_ID = "catalog";
+export const REMOTE_ORIGIN: unique symbol;   // Yjs transaction origin for updates applied from sync
+export interface DocMeta {
+  id: string; title: string; createdAt: number; updatedAt: number; deletedAt: number | null;
+  publishedSlug?: string; publishKind?: "public" | "private"; manageToken?: string; shareKey?: string;
+}
+export class Vault {
+  static open(db: FoxpadDB): Promise<Vault>;   // loads catalog Y.Doc from IDB
+  readonly db: FoxpadDB;
+  readonly catalog: Y.Doc;                       // Y.Map "docs": docId -> Y.Map of DocMeta fields
+  listDocs(opts?: { includeDeleted?: boolean }): DocMeta[];   // sorted updatedAt desc
+  getMeta(id: string): DocMeta | undefined;
+  createDoc(init?: { title?: string; markdown?: string }): Promise<string>; // uuid v4
+  updateMeta(id: string, patch: Partial<Omit<DocMeta, "id">>): void;
+  deleteDoc(id: string): void;                   // soft delete (deletedAt)
+  restoreDoc(id: string): void;
+  openDoc(id: string): Promise<Y.Doc>;           // lazy load + cache; persists updates to IDB (debounced compaction of state)
+  closeDoc(id: string): void;                    // flush + drop from memory
+  allDocIds(): string[];                         // catalog + every doc id incl. deleted
+  /** Fires for every update NOT originating from REMOTE_ORIGIN (local edits), docId "catalog" included. Updates are also written to the IDB outbox by Vault itself. */
+  onLocalUpdate(cb: (docId: string, update: Uint8Array) => void): () => void;
+  /** Apply an update received from sync (origin REMOTE_ORIGIN). Works for unloaded docs (merges into stored state). Does NOT add to outbox. */
+  applyRemoteUpdate(docId: string, update: Uint8Array): Promise<void>;
+  /** Full state as update (Y.encodeStateAsUpdate) for loaded or stored docs. */
+  encodeDocState(docId: string): Promise<Uint8Array>;
+  onCatalogChange(cb: () => void): () => void;
+  /** Plain text of a doc (for search) */
+  getDocText(id: string): Promise<string>;
+  flush(): Promise<void>;                        // persist all pending state
+}
+```
+
+## Sync client — `src/client/sync/client.ts`
+
+```ts
+export type SyncStatus = "local" | "connecting" | "syncing" | "synced" | "offline" | "error";
+export class SyncClient {
+  constructor(opts: { vault: Vault; keys: VaultKeys; url: string /* ws(s)://host/api/sync/:vaultId */ });
+  start(): void; stop(): void;
+  readonly status: SyncStatus;
+  onStatus(cb: (s: SyncStatus) => void): () => void;
+}
+```
+Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply decrypted updates via `vault.applyRemoteUpdate` and persist lastSeenSeq → on `pull_done`: if `!meta.syncedOnce` push full state of every doc (catalog included), clear outbox, set syncedOnce; then flush outbox (each record → push; delete on ack) → live mode: new local updates go to outbox (Vault does it) and are pushed. Reconnect with exponential backoff + jitter, `online`/`offline` events, ping every 30s. Compaction: when `docRows > COMPACT_THRESHOLD` for a doc (from ack/update), send `compact{docId, upToSeq: highest seq applied for that doc, payload: encrypt(encodeDocState)}` (at most one in flight per doc).
+
+## Worker — `src/worker/*`
+
+- `index.ts`: default export `{ fetch }`, re-exports `VaultSyncDO`. Routes: `GET /api/sync/:vaultId` (WS upgrade → `env.VAULT_SYNC.idFromName(vaultId)`), `/api/publish*`, `/api/share/:slug`, `/p/:slug`, `/s/:slug`; everything else → `env.ASSETS.fetch`.
+- `vault-sync-do.ts`: `export class VaultSyncDO extends DurableObject` — SQLite schema from the plan, WebSocket Hibernation API (`ctx.acceptWebSocket`, `webSocketMessage`, attachments to remember authed state), protocol from `src/shared/protocol.ts`. Max payload size limit (e.g. 2 MiB). Compaction reuses seq = upToSeq for the snapshot row in one transaction.
+- `publish.ts`: KV key `pub:<slug>` → `{ kind, title?, html?, ciphertext?, manageHash, createdAt, updatedAt }`. `/p/:slug` serves rendered HTML with strict CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`). `/s/:slug` serves the static viewer page (built asset `viewer.html`, entry `src/client/viewer.ts`) which fetches `/api/share/:slug` and decrypts with the `#key` fragment.
+- Env: `interface Env { ASSETS: Fetcher; VAULT_SYNC: DurableObjectNamespace<VaultSyncDO>; PUBLISHED: KVNamespace }`.
+
+## Additions after review (multi-tab + pairing hardening)
+
+- `FoxpadDB.ensureVaultKey(gen: () => string): Promise<string>` — atomic set-if-absent; `deleteOutboxForDoc(docId)`.
+- `MetaRecord` adds: `previousVaultKey?`, `welcomeDocId?`, `taintedDocs?: string[]` (docs with skipped rows — never compacted).
+- `Vault.onError(cb)` (storage write failures → toast), `Vault.purgeDoc(id)` (hard delete, used for an untouched Welcome doc before pairing).
+- `handlePairingOnBoot(db, hash)` — the `#pair=` hash is captured and stripped synchronously at the top of `main.ts`; the dialog always confirms and shows the vault fingerprint (also shown in Settings → Sync).
+- Single-writer tabs: `navigator.locks` lock `foxpad-vault` held for the tab's lifetime; BroadcastChannel `foxpad` carries `takeover` / `vault-changed` (`src/client/tabs.ts`).

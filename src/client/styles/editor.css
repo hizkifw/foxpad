@@ -1,0 +1,298 @@
+/*
+ * Structural editor styles: ProseMirror base, GFM blocks, tables, task items, toolbar & link popover.
+ * Colors come from variables defined by the main stylesheet:
+ *   --fp-fg --fp-bg --fp-muted --fp-border --fp-accent --fp-code-bg
+ */
+
+/* ---------- ProseMirror base (from prosemirror-view/style/prosemirror.css) ---------- */
+.ProseMirror {
+  position: relative;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+  white-space: break-spaces;
+  -webkit-font-variant-ligatures: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0;
+  outline: none;
+  color: var(--fp-fg);
+  caret-color: var(--fp-fg);
+  line-height: 1.6;
+  min-height: 60vh;
+  padding-bottom: 30vh;
+}
+.ProseMirror pre { white-space: pre-wrap; }
+.ProseMirror li { position: relative; }
+.ProseMirror-hideselection *::selection { background: transparent; }
+.ProseMirror-hideselection *::-moz-selection { background: transparent; }
+.ProseMirror-hideselection { caret-color: transparent; }
+.ProseMirror [draggable][contenteditable=false] { user-select: text; }
+/* The editing surface itself never shows a focus ring (main.css has a global :focus-visible outline). */
+.ProseMirror:focus-visible { outline: none; }
+.ProseMirror-selectednode { outline: 2px solid var(--fp-accent); }
+li.ProseMirror-selectednode { outline: none; }
+li.ProseMirror-selectednode::after {
+  content: "";
+  position: absolute;
+  inset: -2px -2px -2px -32px;
+  border: 2px solid var(--fp-accent);
+  pointer-events: none;
+}
+img.ProseMirror-separator { display: inline !important; border: none !important; margin: 0 !important; }
+
+/* Gap cursor */
+.ProseMirror-gapcursor { display: none; pointer-events: none; position: absolute; }
+.ProseMirror-gapcursor:after {
+  content: "";
+  display: block;
+  position: absolute;
+  top: -2px;
+  width: 20px;
+  border-top: 1px solid var(--fp-fg);
+  animation: fp-gapcursor-blink 1.1s steps(2, start) infinite;
+}
+@keyframes fp-gapcursor-blink { to { visibility: hidden; } }
+.ProseMirror-focused .ProseMirror-gapcursor { display: block; }
+
+/* y-prosemirror inserts these when remote cursors are rendered (not used, but harmless) */
+.ProseMirror-yjs-cursor { position: relative; margin-left: -1px; margin-right: -1px; border-left: 1px solid; word-break: normal; pointer-events: none; }
+
+/* ---------- Blocks ---------- */
+.fp-editor-content > * + * { margin-top: 0.75em; }
+.fp-editor-content p { margin: 0; }
+.fp-editor-content h1,
+.fp-editor-content h2,
+.fp-editor-content h3,
+.fp-editor-content h4,
+.fp-editor-content h5,
+.fp-editor-content h6 { line-height: 1.25; margin: 1.2em 0 0.4em; font-weight: 600; }
+.fp-editor-content > :first-child { margin-top: 0; }
+.fp-editor-content h1 { font-size: 2em; }
+.fp-editor-content h2 { font-size: 1.5em; }
+.fp-editor-content h3 { font-size: 1.25em; }
+.fp-editor-content h4 { font-size: 1.05em; }
+.fp-editor-content h5 { font-size: 0.95em; }
+.fp-editor-content h6 { font-size: 0.9em; color: var(--fp-muted); }
+
+.fp-editor-content blockquote {
+  margin: 0.75em 0;
+  padding: 0 0 0 1em;
+  border-left: 3px solid var(--fp-border);
+  color: var(--fp-muted);
+}
+.fp-editor-content hr {
+  border: none;
+  border-top: 2px solid var(--fp-border);
+  margin: 1.5em 0;
+}
+.fp-editor-content a { color: var(--fp-accent); text-decoration: underline; cursor: text; }
+.fp-editor-content s { text-decoration: line-through; }
+
+.fp-editor-content code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.9em;
+  background: var(--fp-code-bg);
+  border-radius: 4px;
+  padding: 0.1em 0.3em;
+}
+.fp-editor-content pre {
+  background: var(--fp-code-bg);
+  border: 1px solid var(--fp-border);
+  border-radius: 6px;
+  padding: 0.75em 1em;
+  overflow-x: auto;
+  position: relative;
+  tab-size: 4;
+}
+.fp-editor-content pre code { background: none; padding: 0; font-size: 0.875em; border-radius: 0; }
+.fp-editor-content pre[data-language]::after {
+  content: attr(data-language);
+  position: absolute;
+  top: 0.3em;
+  right: 0.6em;
+  font-size: 0.7em;
+  color: var(--fp-muted);
+  font-family: ui-monospace, monospace;
+  pointer-events: none;
+}
+
+/* Lists */
+.fp-editor-content ul,
+.fp-editor-content ol { margin: 0.5em 0; padding-left: 1.6em; }
+.fp-editor-content li > p { margin: 0; }
+.fp-editor-content li + li { margin-top: 0.15em; }
+.fp-editor-content li > ul,
+.fp-editor-content li > ol { margin: 0.15em 0; }
+
+/* Task lists */
+.fp-editor-content ul[data-type="task-list"] { list-style: none; padding-left: 0.2em; }
+.fp-editor-content ul[data-type="task-list"] ul[data-type="task-list"] { padding-left: 1.6em; }
+.fp-task-item { display: flex; align-items: flex-start; gap: 0.5em; }
+.fp-task-checkbox { flex: 0 0 auto; display: inline-flex; align-items: center; height: 1.6em; user-select: none; }
+.fp-task-checkbox input {
+  margin: 0;
+  width: 1em;
+  height: 1em;
+  cursor: pointer;
+  accent-color: var(--fp-accent);
+}
+.fp-task-content { flex: 1 1 auto; min-width: 0; }
+/* Plain items inside a mixed task list keep a bullet, aligned with the checkboxes. */
+.fp-editor-content ul[data-type="task-list"] > li:not(.fp-task-item) { list-style: disc; margin-left: 1.3em; }
+.fp-task-item.fp-checked > .fp-task-content > p { color: var(--fp-muted); text-decoration: line-through; }
+
+/* Tables */
+.fp-editor-content .tableWrapper { overflow-x: auto; margin: 1em 0; }
+.fp-editor-content table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  overflow: hidden;
+  margin: 0;
+}
+.fp-editor-content td,
+.fp-editor-content th {
+  border: 1px solid var(--fp-border);
+  padding: 0.35em 0.6em;
+  vertical-align: top;
+  box-sizing: border-box;
+  position: relative;
+  min-width: 3em;
+}
+.fp-editor-content th { font-weight: 600; text-align: left; background: var(--fp-code-bg); }
+.fp-editor-content td > p,
+.fp-editor-content th > p { margin: 0; }
+.fp-editor-content .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--fp-accent);
+  opacity: 0.15;
+  pointer-events: none;
+  z-index: 2;
+}
+.fp-editor-content .column-resize-handle {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  background-color: var(--fp-accent);
+  pointer-events: none;
+  z-index: 20;
+}
+.ProseMirror.resize-cursor { cursor: col-resize; }
+
+/* Drop cursor */
+.fp-dropcursor { background: var(--fp-accent); }
+
+/* Markdown file drag & drop target */
+.fp-drop-active { outline: 2px dashed var(--fp-accent); outline-offset: -6px; }
+
+/* ---------- Toolbar ---------- */
+.fp-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  color: var(--fp-fg);
+  background: var(--fp-bg);
+  border-bottom: 1px solid var(--fp-border);
+  user-select: none;
+}
+/*
+ * Narrow screens: the app shell makes the toolbar mount a horizontal scroller. Pure-CSS scroll shadows
+ * (the "local" bg-coloured covers scroll with the content and hide the "scroll" shadows at either end)
+ * hint that more buttons are off-screen; trailing padding keeps the last button clear of the sync status.
+ * Selectors are doubled-up for specificity because main.css (loaded later) styles the same elements.
+ */
+@media (max-width: 759px) {
+  .fp-topbar .fp-toolbar-mount {
+    background:
+      linear-gradient(to right, var(--fp-bg) 14px, transparent) left center / 32px 100% no-repeat local,
+      linear-gradient(to left, var(--fp-bg) 14px, transparent) right center / 32px 100% no-repeat local,
+      linear-gradient(to right, color-mix(in srgb, var(--fp-fg) 16%, transparent), transparent) left center / 12px 100% no-repeat scroll,
+      linear-gradient(to left, color-mix(in srgb, var(--fp-fg) 16%, transparent), transparent) right center / 12px 100% no-repeat scroll;
+    background-color: var(--fp-bg);
+  }
+  .fp-topbar .fp-toolbar-mount > .fp-toolbar { padding-inline-end: 14px; }
+}
+.fp-tb-group { display: inline-flex; align-items: center; gap: 1px; }
+.fp-tb-sep { width: 1px; height: 20px; margin: 0 4px; background: var(--fp-border); }
+.fp-tb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.fp-tb-btn-text { font-family: Georgia, "Times New Roman", serif; font-size: 15px; }
+.fp-tb-btn:hover:not(:disabled) { background: var(--fp-code-bg); }
+.fp-tb-btn:focus-visible { outline: 2px solid var(--fp-accent); outline-offset: -2px; }
+.fp-tb-btn:disabled { opacity: 0.35; cursor: default; }
+.fp-tb-btn.fp-active { background: var(--fp-code-bg); color: var(--fp-accent); }
+.fp-tb-select {
+  height: 28px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.fp-tb-select:hover { border-color: var(--fp-border); }
+.fp-icon { display: block; pointer-events: none; }
+.fp-hidden { display: none !important; }
+
+/* ---------- Link popover ---------- */
+.fp-link-popover {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  max-width: calc(100vw - 16px);
+  color: var(--fp-fg);
+  background: var(--fp-bg);
+  border: 1px solid var(--fp-border);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
+  font-size: 13px;
+}
+.fp-link-input {
+  width: 240px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--fp-border);
+  border-radius: 4px;
+  background: var(--fp-bg);
+  color: var(--fp-fg);
+  font: inherit;
+}
+.fp-link-input:focus { outline: 2px solid var(--fp-accent); outline-offset: -1px; }
+.fp-link-apply,
+.fp-link-remove {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--fp-border);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.fp-link-apply { background: var(--fp-accent); border-color: var(--fp-accent); color: var(--fp-bg); }
+.fp-link-remove:disabled { opacity: 0.4; cursor: default; }
+.fp-link-open { color: var(--fp-accent); white-space: nowrap; }

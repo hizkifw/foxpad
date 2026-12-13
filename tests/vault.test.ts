@@ -1,0 +1,489 @@
+import "fake-indexeddb/auto";
+import { afterEach, describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { FoxpadDB } from "../src/client/storage/idb";
+import { CATALOG_ID, REMOTE_ORIGIN, Vault, type TabLink, type VaultOptions, type VaultWire } from "../src/client/storage/vault";
+
+let n = 0;
+const open: { vaults: Vault[]; dbs: FoxpadDB[] } = { vaults: [], dbs: [] };
+
+async function freshDb(name = `test-${++n}-${Math.random()}`): Promise<FoxpadDB> {
+  const db = await FoxpadDB.open(name);
+  open.dbs.push(db);
+  return db;
+}
+
+async function openVault(db: FoxpadDB, opts?: VaultOptions): Promise<Vault> {
+  const v = await Vault.open(db, opts);
+  open.vaults.push(v);
+  return v;
+}
+
+afterEach(async () => {
+  for (const v of open.vaults.splice(0)) await v.close({ discard: true });
+  for (const db of open.dbs.splice(0)) db.close();
+});
+
+function appendParagraph(ydoc: Y.Doc, text: string): void {
+  const frag = ydoc.getXmlFragment("prosemirror");
+  const p = new Y.XmlElement("paragraph");
+  p.insert(0, [new Y.XmlText(text)]);
+  frag.insert(frag.length, [p]);
+}
+
+/** Simulates a second tab: a new connection + Vault on the same database name. */
+async function reopen(dbName: string): Promise<{ db: FoxpadDB; vault: Vault }> {
+  const db = await freshDb(dbName);
+  return { db, vault: await openVault(db) };
+}
+
+describe("FoxpadDB", () => {
+  it("meta defaults and patching", async () => {
+    const db = await freshDb();
+    expect(await db.getMeta()).toEqual({ lastSeenSeq: 0 });
+    await db.setMeta({ vaultKey: "abc", lastSeenSeq: 5 });
+    expect(await db.setMeta({ theme: "dark" })).toEqual({ vaultKey: "abc", lastSeenSeq: 5, theme: "dark" });
+    await db.setMeta({ theme: undefined });
+    expect(await db.getMeta()).toEqual({ vaultKey: "abc", lastSeenSeq: 5 });
+  });
+
+  it("ensureVaultKey is atomic: racing first launches agree on one key", async () => {
+    const name = `race-${Math.random()}`;
+    const db1 = await freshDb(name);
+    const db2 = await freshDb(name);
+    await db1.setMeta({ theme: "dark" });
+    const [k1, k2] = await Promise.all([db1.ensureVaultKey("key-from-tab-1"), db2.ensureVaultKey("key-from-tab-2")]);
+    expect(k1).toBe(k2);
+    expect(["key-from-tab-1", "key-from-tab-2"]).toContain(k1);
+    expect(await db1.getMeta()).toEqual({ lastSeenSeq: 0, theme: "dark", vaultKey: k1 });
+    // Existing key is never overwritten.
+    expect(await db2.ensureVaultKey("another")).toBe(k1);
+  });
+
+  it("deleteOutboxForDoc only drops that doc's records", async () => {
+    const db = await freshDb();
+    await db.addOutbox("d1", new Uint8Array([1]));
+    await db.addOutbox("d2", new Uint8Array([2]));
+    await db.addOutbox("d1", new Uint8Array([3]));
+    await db.deleteOutboxForDoc("d1");
+    expect((await db.listOutbox()).map((r) => r.docId)).toEqual(["d2"]);
+  });
+
+  it("outbox ordering, limits and deletion", async () => {
+    const db = await freshDb();
+    const a = await db.addOutbox("d1", new Uint8Array([1]));
+    const b = await db.addOutbox("d2", new Uint8Array([2]));
+    await db.addOutbox("d1", new Uint8Array([3]));
+    const all = await db.listOutbox();
+    expect(all.map((r) => r.docId)).toEqual(["d1", "d2", "d1"]);
+    expect(all[2].update).toEqual(new Uint8Array([3]));
+    expect(await db.listOutbox(1)).toHaveLength(1);
+    expect((await db.listOutboxForDoc("d1")).map((r) => r.update[0])).toEqual([1, 3]);
+    await db.deleteOutbox([a, b]);
+    expect(await db.listOutbox()).toHaveLength(1);
+    await db.clearOutbox();
+    expect(await db.listOutbox()).toHaveLength(0);
+  });
+});
+
+describe("Vault", () => {
+  it("persists catalog and content across reopen", async () => {
+    const name = `persist-${Math.random()}`;
+    const db = await freshDb(name);
+    const v = await openVault(db);
+    const id = await v.createDoc({ title: "Notes" });
+    const id2 = await v.createDoc();
+    expect(v.getMeta(id2)?.title).toBe("Untitled");
+    expect(v.getMeta(id)).toMatchObject({ id, title: "Notes", deletedAt: null });
+    const ydoc = await v.openDoc(id);
+    expect(await v.openDoc(id)).toBe(ydoc);
+    appendParagraph(ydoc, "hello");
+    appendParagraph(ydoc, "world");
+    v.updateMeta(id, { publishedSlug: "slug1", publishKind: "public" });
+    v.deleteDoc(id2);
+    await v.flush();
+    expect(await v.getDocText(id)).toBe("hello\nworld");
+
+    const { vault: v2 } = await reopen(name);
+    expect(v2.listDocs().map((d) => d.id)).toEqual([id]);
+    expect(v2.listDocs({ includeDeleted: true })).toHaveLength(2);
+    expect(v2.getMeta(id)).toMatchObject({ title: "Notes", publishedSlug: "slug1", publishKind: "public" });
+    expect(v2.getMeta(id2)?.deletedAt).toBeTypeOf("number");
+    expect(await v2.getDocText(id)).toBe("hello\nworld");
+    const y2 = await v2.openDoc(id);
+    expect(y2.getXmlFragment("prosemirror").length).toBe(2);
+    expect(v2.allDocIds().sort()).toEqual([CATALOG_ID, id, id2].sort());
+    v2.restoreDoc(id2);
+    expect(v2.listDocs()).toHaveLength(2);
+  });
+
+  it("writes local updates to the outbox but not remote ones", async () => {
+    const db = await freshDb();
+    const v = await openVault(db);
+    const seen: string[] = [];
+    v.onLocalUpdate((docId) => seen.push(docId));
+    const id = await v.createDoc({ title: "A" });
+    const ydoc = await v.openDoc(id);
+    appendParagraph(ydoc, "local");
+    await v.flush();
+    const outbox = await db.listOutbox();
+    expect(outbox.map((r) => r.docId)).toEqual([CATALOG_ID, id]); // createDoc, edit (updatedAt bump is throttled)
+    expect(seen).toEqual(outbox.map((r) => r.docId));
+
+    // a remote update to the loaded doc
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(ydoc));
+    const before = Y.encodeStateVector(other);
+    appendParagraph(other, "remote");
+    await v.applyRemoteUpdate(id, Y.encodeStateAsUpdate(other, before));
+    await v.flush();
+    expect(await db.listOutbox()).toHaveLength(outbox.length);
+    expect(seen).toHaveLength(outbox.length);
+    expect(await v.getDocText(id)).toBe("local\nremote");
+    // remote state was persisted immediately
+    const tmp = new Y.Doc();
+    Y.applyUpdate(tmp, (await db.getDocState(id))!);
+    expect(tmp.getXmlFragment("prosemirror").length).toBe(2);
+  });
+
+  it("applyRemoteUpdate to an unloaded doc is visible on open", async () => {
+    const db = await freshDb();
+    const v = await openVault(db);
+    const src = new Y.Doc();
+    appendParagraph(src, "from afar");
+    await v.applyRemoteUpdate("remote-doc", Y.encodeStateAsUpdate(src));
+    const src2 = new Y.Doc();
+    Y.applyUpdate(src2, Y.encodeStateAsUpdate(src));
+    const sv = Y.encodeStateVector(src2);
+    appendParagraph(src2, "second");
+    await v.applyRemoteUpdate("remote-doc", Y.encodeStateAsUpdate(src2, sv));
+    expect(await db.listOutbox()).toHaveLength(0);
+    expect(await v.getDocText("remote-doc")).toBe("from afar\nsecond");
+    const ydoc = await v.openDoc("remote-doc");
+    expect(ydoc.getXmlFragment("prosemirror").length).toBe(2);
+    expect(await v.encodeDocState("remote-doc")).toEqual(Y.encodeStateAsUpdate(ydoc));
+  });
+
+  it("remote catalog updates fire onCatalogChange", async () => {
+    const a = await openVault(await freshDb());
+    const b = await openVault(await freshDb());
+    let changes = 0;
+    b.onCatalogChange(() => changes++);
+    const id = await a.createDoc({ title: "Shared" });
+    await b.applyRemoteUpdate(CATALOG_ID, await a.encodeDocState(CATALOG_ID));
+    expect(changes).toBeGreaterThan(0);
+    expect(b.getMeta(id)?.title).toBe("Shared");
+  });
+
+  it("two vaults converge through update exchange", async () => {
+    const a = await openVault(await freshDb());
+    const b = await openVault(await freshDb());
+    const pipe = (from: Vault, to: Vault) =>
+      from.onLocalUpdate((docId, u) => void to.applyRemoteUpdate(docId, u));
+    pipe(a, b);
+    pipe(b, a);
+
+    const id = await a.createDoc({ title: "Doc" });
+    const ya = await a.openDoc(id);
+    appendParagraph(ya, "from A");
+    await a.flush();
+    await b.flush();
+    expect(b.getMeta(id)?.title).toBe("Doc");
+    const yb = await b.openDoc(id);
+    appendParagraph(yb, "from B");
+    b.updateMeta(id, { title: "Renamed by B" });
+    a.updateMeta(id, { shareKey: "k" }); // concurrent edit of a different field merges
+    await Promise.all([a.flush(), b.flush()]);
+    await Promise.all([a.flush(), b.flush()]);
+
+    expect(await a.getDocText(id)).toBe(await b.getDocText(id));
+    expect((await a.getDocText(id)).split("\n").sort()).toEqual(["from A", "from B"]);
+    for (const v of [a, b]) expect(v.getMeta(id)).toMatchObject({ title: "Renamed by B", shareKey: "k" });
+    expect(await a.encodeDocState(id)).toBeTruthy();
+    expect(Y.encodeStateVector(ya)).toEqual(Y.encodeStateVector(yb));
+  });
+
+  it("merges outbox updates on load when the state write never happened", async () => {
+    const name = `crash-${Math.random()}`;
+    const db = await freshDb(name);
+    const v = await openVault(db, { saveDelayMs: 60_000 });
+    const id = await v.createDoc({ title: "Crashy" });
+    const ydoc = await v.openDoc(id);
+    appendParagraph(ydoc, "unsaved");
+    await v.outboxIdle();
+    // "crash": no state was ever written to the docs store
+    expect(await db.listDocStateIds()).toEqual([]);
+    await v.close({ discard: true });
+
+    const { db: db2, vault: v2 } = await reopen(name);
+    expect(v2.getMeta(id)?.title).toBe("Crashy");
+    expect(await v2.getDocText(id)).toBe("unsaved");
+    await v2.openDoc(id);
+    await v2.flush(); // compacts outbox-only changes into state
+    expect((await db2.listDocStateIds()).sort()).toEqual([CATALOG_ID, id].sort());
+  });
+
+  it("deleting outbox records flushes pending state first", async () => {
+    const name = `prune-${Math.random()}`;
+    const db = await freshDb(name);
+    const v = await openVault(db, { saveDelayMs: 60_000 });
+    const id = await v.createDoc();
+    appendParagraph(await v.openDoc(id), "kept");
+    await v.outboxIdle();
+    await db.deleteOutbox((await db.listOutbox()).map((r) => r.id));
+    await v.close({ discard: true });
+    const { vault: v2 } = await reopen(name);
+    expect(await v2.getDocText(id)).toBe("kept");
+  });
+
+  it("a failed state flush aborts outbox deletion (records kept) and reports the error", async () => {
+    const db = await freshDb();
+    const v = await openVault(db, { saveDelayMs: 60_000 });
+    const errors: string[] = [];
+    v.onError((kind) => errors.push(kind));
+    const id = await v.createDoc();
+    appendParagraph(await v.openDoc(id), "unsaved");
+    await v.outboxIdle();
+    const ids = (await db.listOutbox()).map((r) => r.id);
+    expect(ids.length).toBeGreaterThan(0);
+
+    const realPut = db.putDocState.bind(db);
+    db.putDocState = async () => {
+      throw new Error("QuotaExceededError");
+    };
+    await expect(db.deleteOutbox(ids)).rejects.toThrow("QuotaExceededError");
+    await expect(db.clearOutbox()).rejects.toThrow("QuotaExceededError");
+    expect((await db.listOutbox()).map((r) => r.id)).toEqual(ids);
+    expect(errors).toContain("save");
+
+    // A closed doc whose final save failed is retried by the next flush, then pruning works.
+    v.closeDoc(id);
+    await new Promise((r) => setTimeout(r, 10));
+    await expect(db.deleteOutbox(ids)).rejects.toThrow();
+    db.putDocState = realPut;
+    await db.deleteOutbox(ids);
+    expect(await db.listOutbox()).toHaveLength(0);
+    expect(await v.getDocText(id)).toBe("unsaved");
+  });
+
+  it("a failed outbox write resets syncedOnce and reports the error", async () => {
+    const db = await freshDb();
+    await db.setMeta({ syncedOnce: true });
+    const v = await openVault(db);
+    const errors: string[] = [];
+    const local: string[] = [];
+    v.onError((kind) => errors.push(kind));
+    v.onLocalUpdate((docId) => local.push(docId));
+    db.addOutbox = async () => {
+      throw new Error("disk full");
+    };
+    await v.createDoc({ title: "x" });
+    await v.outboxIdle();
+    expect(errors).toEqual(["outbox"]);
+    expect(local).toEqual([]);
+    expect((await db.getMeta()).syncedOnce).toBe(false);
+  });
+
+  it("purgeDoc removes catalog entry, state and outbox records", async () => {
+    const name = `purge-${Math.random()}`;
+    const db = await freshDb(name);
+    const v = await openVault(db);
+    const keep = await v.createDoc({ title: "keep" });
+    const gone = await v.createDoc({ title: "gone" });
+    appendParagraph(await v.openDoc(gone), "bye");
+    await v.flush();
+    await v.purgeDoc(gone);
+    expect(v.getMeta(gone)).toBeUndefined();
+    expect(v.allDocIds()).not.toContain(gone);
+    expect(await db.getDocState(gone)).toBeUndefined();
+    expect((await db.listOutbox()).some((r) => r.docId === gone)).toBe(false);
+    await v.close();
+    const { vault: v2 } = await reopen(name);
+    expect(v2.listDocs().map((d) => d.id)).toEqual([keep]);
+  });
+
+  it("createDoc with markdown uses the injected initializer", async () => {
+    const db = await freshDb();
+    await expect((await openVault(db)).createDoc({ markdown: "# x" })).rejects.toThrow();
+    const v = await openVault(await freshDb(), {
+      initDocFromMarkdown: (ydoc, md) => appendParagraph(ydoc, md.replace(/^# /, "")),
+    });
+    const id = await v.createDoc({ title: "Imported", markdown: "# Heading" });
+    expect(await v.getDocText(id)).toBe("Heading");
+  });
+
+  it("closeDoc persists and drops the doc", async () => {
+    const db = await freshDb();
+    const v = await openVault(db, { saveDelayMs: 60_000 });
+    const id = await v.createDoc();
+    const y1 = await v.openDoc(id);
+    appendParagraph(y1, "closing");
+    v.closeDoc(id);
+    const y2 = await v.openDoc(id);
+    expect(y2).not.toBe(y1);
+    expect(await v.getDocText(id)).toBe("closing");
+    expect(await db.getDocState(id)).toBeInstanceOf(Uint8Array);
+  });
+
+  it("clearAll wipes everything", async () => {
+    const name = `clear-${Math.random()}`;
+    const db = await freshDb(name);
+    const v = await openVault(db);
+    const id = await v.createDoc();
+    appendParagraph(await v.openDoc(id), "gone");
+    await db.setMeta({ vaultKey: "k", lastSeenSeq: 9 });
+    await v.close({ discard: true });
+    await db.clearAll();
+    expect(await db.getMeta()).toEqual({ lastSeenSeq: 0 });
+    expect(await db.listOutbox()).toEqual([]);
+    expect(await db.listDocStateIds()).toEqual([]);
+    const { vault: v2 } = await reopen(name);
+    expect(v2.listDocs({ includeDeleted: true })).toEqual([]);
+    expect(await v2.getDocText(id)).toBe("");
+  });
+
+  it("local content edits bump catalog updatedAt (throttled)", async () => {
+    const v = await openVault(await freshDb(), { metaBumpIntervalMs: 30 });
+    const id = await v.createDoc();
+    const created = v.getMeta(id)!.updatedAt;
+    const ydoc = await v.openDoc(id);
+    await new Promise((r) => setTimeout(r, 40));
+    appendParagraph(ydoc, "a");
+    const first = v.getMeta(id)!.updatedAt;
+    expect(first).toBeGreaterThan(created);
+    appendParagraph(ydoc, "b"); // within the window: deferred to a trailing bump
+    expect(v.getMeta(id)!.updatedAt).toBe(first);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(v.getMeta(id)!.updatedAt).toBeGreaterThan(first);
+  });
+
+  it("REMOTE_ORIGIN is exported as a symbol", () => {
+    expect(typeof REMOTE_ORIGIN).toBe("symbol");
+  });
+});
+
+/* ---------------- multiple tabs: one leader writes, followers relay ---------------- */
+
+describe("Vault leader/follower tabs", () => {
+  const channels: BroadcastChannel[] = [];
+  afterEach(() => {
+    for (const c of channels.splice(0)) c.close();
+  });
+
+  /** A tab's link on a real (Node) BroadcastChannel; `log` records what this tab posted. */
+  function link(name: string, log: VaultWire[] = []): TabLink {
+    const ch = new BroadcastChannel(name);
+    channels.push(ch);
+    return {
+      post: (m) => {
+        log.push(m);
+        ch.postMessage(m);
+      },
+      subscribe(cb) {
+        const h = (e: Event) => cb((e as MessageEvent<VaultWire>).data);
+        ch.addEventListener("message", h);
+        return () => ch.removeEventListener("message", h);
+      },
+    };
+  }
+
+  /** Two "tabs" on one database: a leader and a follower (each with its own connection, as in a browser). */
+  async function tabs(opts: VaultOptions = {}) {
+    const dbName = `tabs-${Math.random()}`;
+    const chName = `ch-${Math.random()}`;
+    const leaderDb = await freshDb(dbName);
+    const leader = await openVault(leaderDb, { ...opts, role: "leader", tabs: link(chName) });
+    const followerDb = await freshDb(dbName);
+    const writes: string[] = [];
+    for (const m of ["putDocState", "addOutbox", "deleteOutbox", "setMeta", "clearAll", "deleteDocState"] as const) {
+      const orig = (followerDb[m] as (...a: unknown[]) => Promise<unknown>).bind(followerDb);
+      (followerDb as unknown as Record<string, unknown>)[m] = (...a: unknown[]) => {
+        writes.push(m);
+        return orig(...a);
+      };
+    }
+    const sent: VaultWire[] = [];
+    const follower = await openVault(followerDb, { ...opts, role: "follower", tabs: link(chName, sent), tabTimeoutMs: 300 });
+    return { dbName, chName, leaderDb, leader, followerDb, follower, writes, sent };
+  }
+
+  const until = async (cond: () => boolean | Promise<boolean>, what: string) => {
+    const end = Date.now() + 3000;
+    while (!(await cond())) {
+      if (Date.now() > end) throw new Error(`timeout: ${what}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  it("a follower's edits reach the leader, which persists them; the follower never writes to IndexedDB", async () => {
+    const t = await tabs();
+    const id = await t.follower.createDoc({ title: "From follower" });
+    appendParagraph(await t.follower.openDoc(id), "typed in tab 2");
+    await until(() => t.leader.getMeta(id)?.title === "From follower", "catalog relayed");
+    await until(async () => (await t.leader.getDocText(id)) === "typed in tab 2", "content relayed");
+    await t.leader.flush();
+    expect((await t.leaderDb.listOutbox()).some((r) => r.docId === id)).toBe(true); // → sync
+    expect(t.writes).toEqual([]);
+    // A fresh tab (reload) reads it back from storage.
+    const { vault: again } = await reopen(t.dbName);
+    expect(await again.getDocText(id)).toBe("typed in tab 2");
+  });
+
+  it("leader edits (incl. unsaved ones) show up in an open follower doc and when the follower opens a doc", async () => {
+    const t = await tabs({ saveDelayMs: 60_000 });
+    const id = await t.leader.createDoc({ title: "Shared" });
+    const ld = await t.leader.openDoc(id);
+    appendParagraph(ld, "one");
+    await until(() => !!t.follower.getMeta(id), "catalog on follower");
+    // Not saved to the docs store yet (long save delay): the follower gets it from the leader on open.
+    const fd = await t.follower.openDoc(id);
+    expect(fragmentTextOf(fd)).toBe("one");
+    appendParagraph(ld, "two");
+    await until(() => fragmentTextOf(fd) === "one\ntwo", "live relay to follower");
+    appendParagraph(fd, "three");
+    await until(() => fragmentTextOf(ld) === "one\ntwo\nthree", "live relay to leader");
+    expect(t.writes).toEqual([]);
+  });
+
+  it("promotion: when the leader dies, the follower takes over and persists what only it had", async () => {
+    const t = await tabs({ saveDelayMs: 60_000 });
+    const id = await t.follower.createDoc({ title: "Survivor" });
+    const fd = await t.follower.openDoc(id);
+    appendParagraph(fd, "before");
+    await until(async () => (await t.leader.getDocText(id)) === "before", "relayed");
+    // Leader crashes without saving anything; the follower keeps editing meanwhile.
+    await t.leader.close({ discard: true });
+    appendParagraph(fd, "while leaderless");
+    await t.follower.promote();
+    expect(t.follower.role).toBe("leader");
+    appendParagraph(fd, "as leader");
+    await t.follower.flush();
+    const { vault: again } = await reopen(t.dbName);
+    expect(again.getMeta(id)?.title).toBe("Survivor");
+    expect(await again.getDocText(id)).toBe("before\nwhile leaderless\nas leader");
+    expect((await t.followerDb.listOutbox()).some((r) => r.docId === id)).toBe(true);
+  });
+
+  it("followers re-send their open docs to a newly promoted leader", async () => {
+    const t = await tabs({ saveDelayMs: 60_000 });
+    const id = await t.leader.createDoc({ title: "Doc" });
+    const fd = await t.follower.openDoc(id);
+    await t.leader.close({ discard: true }); // leader gone before it ever saved the catalog/doc
+    appendParagraph(fd, "only in tab 2"); // posted to nobody
+    // A third tab becomes the leader.
+    const thirdDb = await freshDb(t.dbName);
+    const third = await openVault(thirdDb, { role: "follower", tabs: link(t.chName), tabTimeoutMs: 100, saveDelayMs: 60_000 });
+    await third.promote();
+    await until(() => !!third.getMeta(id), "catalog re-sent");
+    await until(async () => (await third.getDocText(id)) === "only in tab 2", "doc re-sent");
+  });
+});
+
+function fragmentTextOf(ydoc: Y.Doc): string {
+  return ydoc
+    .getXmlFragment("prosemirror")
+    .toArray()
+    .map((n) => (n instanceof Y.XmlElement ? n.toArray().map((t) => (t instanceof Y.XmlText ? t.toString() : "")).join("") : ""))
+    .join("\n");
+}
+

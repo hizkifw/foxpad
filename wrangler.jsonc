@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "foxpad",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/p/*", "/s/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "VAULT_SYNC", "class_name": "VaultSyncDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VaultSyncDO"] }],
+  // Per-client-IP abuse limits (Workers Rate Limiting; namespace ids are arbitrary account-unique ints).
+  // PUBLISH_LIMITER: POST/DELETE /api/publish. SYNC_LIMITER: WebSocket upgrades on /api/sync/:vaultId.
+  // The Worker treats a missing binding as "no limit".
+  "ratelimits": [
+    { "name": "PUBLISH_LIMITER", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
+    { "name": "SYNC_LIMITER", "namespace_id": "1002", "simple": { "limit": 60, "period": 60 } }
+  ],
+  // Replace with a real namespace id (`wrangler kv namespace create PUBLISHED`) before deploying.
+  "kv_namespaces": [{ "binding": "PUBLISHED", "id": "00000000000000000000000000000000" }]
+}
