@@ -40,6 +40,26 @@ function stripInlineMarkdown(s: string): string {
 }
 
 /** Title for a document: text of the first non-empty line (heading markers & inline markup stripped). */
+/**
+ * Title + body for importing a .md file. Foxpad keeps the title outside the document body, so a leading
+ * `# Heading` (first non-blank line, ATX level 1) becomes the title and is removed from the body instead of
+ * showing up twice. Otherwise the title is derived with titleFromMarkdown and the body is unchanged.
+ */
+export function splitTitleFromMarkdown(md: string, fallbackName?: string): { title: string; body: string } {
+  const text = md.replace(/\r\n?/g, "\n");
+  const m = /^\s*#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*(?:\n|$)/.exec(text);
+  if (m) {
+    const title = stripInlineMarkdown(m[1].trim());
+    if (title) {
+      return {
+        title: title.length > 120 ? title.slice(0, 117).trimEnd() + "…" : title,
+        body: text.slice(m[0].length).replace(/^\s*\n/, ""),
+      };
+    }
+  }
+  return { title: titleFromMarkdown(md, fallbackName), body: md };
+}
+
 export function titleFromMarkdown(md: string, fallbackName?: string): string {
   const lines = md.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;

@@ -17,7 +17,7 @@ import {
   installMarkdownDrop,
   markdownIntoYDoc,
   pickMarkdownFiles,
-  titleFromMarkdown,
+  splitTitleFromMarkdown,
   yDocToMarkdown,
 } from "./io/markdown-io";
 import { FoxpadDB } from "./storage/idb";
@@ -682,7 +682,8 @@ async function boot(
       for (const f of files) {
         try {
           const md = await f.text();
-          const id = await vault.createDoc({ title: titleFromMarkdown(md, f.name), markdown: md });
+          const { title, body } = splitTitleFromMarkdown(md, f.name);
+          const id = await vault.createDoc({ title, markdown: body });
           if (!refs.has(id)) vault.closeDoc(id);
           last = id;
           count++;

@@ -11,7 +11,7 @@ import { hasSyncedBefore, type FoxpadDB, type MetaRecord } from "../storage/idb"
 import type { DocMeta, Vault } from "../storage/vault";
 import type { VaultChange } from "../tabs";
 import { isUntouchedWelcome } from "../welcome";
-import { markdownIntoYDoc, pickMarkdownFiles, titleFromMarkdown } from "../io/markdown-io";
+import { markdownIntoYDoc, pickMarkdownFiles, splitTitleFromMarkdown } from "../io/markdown-io";
 import { createZip, downloadBlob } from "../io/zip";
 import { publishDoc, publishedUrl, unpublishDoc } from "../io/publish";
 import { choiceDialog, confirmDialog, h, openDialog, type DialogHandle } from "./dialog";
@@ -636,9 +636,10 @@ function backupSection(app: AppContext): HTMLElement {
       for (const f of files) {
         try {
           const text = await f.text();
-          const id = await app.vault.createDoc({ title: titleFromMarkdown(text, f.name) });
+          const { title, body } = splitTitleFromMarkdown(text, f.name);
+          const id = await app.vault.createDoc({ title });
           const ydoc = await app.vault.openDoc(id);
-          markdownIntoYDoc(text, ydoc);
+          markdownIntoYDoc(body, ydoc);
           if (id !== app.activeDocId()) app.vault.closeDoc(id);
           lastId = id;
           ok++;
