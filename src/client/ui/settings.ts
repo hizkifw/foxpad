@@ -79,8 +79,8 @@ export async function askPairing(
   const newKey = parsePairingHash(hash);
   if (!newKey) {
     await choiceDialog({
-      title: "Invalid device link",
-      message: "This device link is incomplete or damaged. Open the link again from your other device's Settings → Sync.",
+      title: "Invalid link",
+      message: "This link is incomplete or invalid. Copy it again from Settings → Sync on your other device.",
       choices: [{ value: "ok", label: "OK", variant: "primary" }],
     });
     return "invalid";
@@ -99,39 +99,39 @@ export async function askPairing(
     h(
       "p",
       { class: "fp-warning" },
-      h("strong", { text: "Only continue if you created this link yourself on your other device. " }),
-      "Whoever made this link can read everything in the vault.",
+      h("strong", { text: "Only continue if you created this link. " }),
+      "Anyone with it can read everything in the vault.",
     ),
-    h("p", { class: "fp-pair-fp" }, "Vault fingerprint: ", fingerprintEl(fp), h("br"), h("span", { class: "fp-muted", text: "Check that your other device shows the same fingerprint in Settings → Sync." })),
+    h("p", { class: "fp-pair-fp" }, "Vault fingerprint: ", fingerprintEl(fp), h("br"), h("span", { class: "fp-muted", text: "Confirm this matches Settings → Sync on your other device." })),
   ];
   if (hasDocs) {
     message.push(
-      h("p", { text: "This device already has documents. If you continue:" }),
+      h("p", { text: "This device already has documents:" }),
       h(
         "ul",
         { class: "fp-pair-options" },
-        h("li", {}, h("strong", { text: "Merge" }), " — keep the documents on this device and add them to the linked vault."),
-        h("li", {}, h("strong", { text: "Replace" }), " — delete every document stored on this device and use only the linked vault."),
+        h("li", {}, h("strong", { text: "Merge" }), " — combine them with the linked vault."),
+        h("li", {}, h("strong", { text: "Replace" }), " — delete local documents and use only the linked vault."),
       ),
       canSwitchBack
-        ? h("p", { class: "fp-muted", text: "You can switch back to this device's current vault later in Settings → Sync." })
-        : h("p", { class: "fp-warning", text: "This device's documents have never been synced: Replace deletes them for good. Export a backup first (Settings → Backup) if unsure." }),
+        ? h("p", { class: "fp-muted", text: "You can switch back to your current vault later in Settings → Sync." })
+        : h("p", { class: "fp-warning", text: "Local documents haven't been synced — Replace deletes them permanently. Export a backup in Settings first if unsure." }),
     );
   }
 
   const choice = await choiceDialog<"cancel" | "link" | "merge" | "replace">({
-    title: "Link this device to another vault?",
+    title: "Link this device?",
     className: "fp-pair-dialog",
     message,
     choices: hasDocs
       ? [
           { value: "cancel", label: "Cancel" },
-          { value: "replace", label: "Replace local docs", variant: "danger" },
-          { value: "merge", label: "Merge local docs" },
+          { value: "replace", label: "Replace", variant: "danger" },
+          { value: "merge", label: "Merge" },
         ]
       : [
           { value: "cancel", label: "Cancel" },
-          { value: "link", label: "Link this device" },
+          { value: "link", label: "Link device" },
         ],
     defaultValue: "cancel",
   });
@@ -158,12 +158,12 @@ export async function linkDevice(
     await app.changeVault?.(res); // reloads every tab on success
     return "linked";
   }
-  if (res === "cancelled") app.toast("Device link cancelled. This device keeps its own documents.");
+  if (res === "cancelled") app.toast("Linking cancelled.");
   else if (res === "same") app.toast(ALREADY_LINKED);
   return res;
 }
 
-export const ALREADY_LINKED = "This device is already linked to that vault.";
+export const ALREADY_LINKED = "Already linked to this vault.";
 
 /* ---------------- Link this device (new device / installed app side) ---------------- */
 
@@ -171,7 +171,7 @@ export const ALREADY_LINKED = "This device is already linked to that vault.";
 function linkUi(app: LinkApp, run: (m: typeof import("./link-device")) => unknown): void {
   import("./link-device").then(run, (err) => {
     console.warn("[foxpad] couldn't load device linking", err);
-    app.toast(navigator.onLine === false ? "Linking a device needs a connection the first time." : "Couldn't load device linking.");
+    app.toast(navigator.onLine === false ? "Connect to the internet to link a device." : "Couldn't load device linking.");
   });
 }
 /** "Link this device": chooser between Scan QR code and Paste link (palette, first-run hint). */
@@ -233,12 +233,12 @@ async function localDocs(vault: Vault, welcomeDocId: string | undefined): Promis
 let settingsOpen: DialogHandle | null = null;
 
 const STATUS_LABEL: Record<SyncStatus, string> = {
-  local: "Sync: off on this device — documents stay on this device only.",
+  local: "Off — documents stay on this device",
   connecting: "Connecting…",
   syncing: "Syncing…",
   synced: "Synced",
-  offline: "Offline — changes are saved on this device and will sync later",
-  error: "Sync error — retrying",
+  offline: "Offline — saved locally, will sync when online",
+  error: "Sync error — retrying…",
 };
 
 function section(title: string, ...children: (Node | string | null | false)[]): HTMLElement {
@@ -382,7 +382,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     "p",
     { class: "fp-warning" },
     h("strong", { text: "Keep this link private. " }),
-    "Anyone with it gets full access to all your documents. Open it (or scan the QR code) on your other device to sync both devices end-to-end encrypted.",
+    "Anyone with it can read all your documents.",
   );
   const reveal = h("div", { class: "fp-pair-reveal" });
   const showBtn = btn("Show link", "", () => void showLink());
@@ -393,19 +393,11 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     "div",
     { class: "fp-link-device" },
     h("h4", { text: "Link another device" }),
-    h(
-      "p",
-      { class: "fp-muted fp-linkdev-roles" },
-      h("strong", { text: "On the device that has your docs:" }),
-      " Show link. ",
-      h("strong", { text: "On the new device (or the installed app):" }),
-      " Scan QR code or Paste link.",
-    ),
-    h("div", { class: "fp-linkdev-give" }, h("h5", { text: "This device has the docs" }), warning, reveal),
+    h("div", { class: "fp-linkdev-give" }, h("h5", { text: "Share from this device" }), warning, reveal),
     h(
       "div",
       { class: "fp-linkdev-take" },
-      h("h5", { text: "This is the new device" }),
+      h("h5", { text: "Join from this device" }),
       h("div", { class: "fp-row" }, scanBtn, pasteBtn),
     ),
   );
@@ -422,17 +414,17 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     if (state === shown) return;
     shown = state;
     if (state === "on") {
-      const stop = btn("Stop syncing on this device", "", () => void stopSync());
+      const stop = btn("Stop syncing", "", () => void stopSync());
       controls.replaceChildren(h("div", { class: "fp-row" }, stop));
       linkCta.hidden = true;
       linkBlock.hidden = false;
     } else {
       const children: Node[] = [];
       if (syncedBefore && app.setSyncEnabled) {
-        const resume = btn("Turn sync back on", "primary", () => {
+        const resume = btn("Turn sync on", "primary", () => {
           void app.setSyncEnabled?.(true).catch((err) => {
             console.error(err);
-            app.toast("Couldn't turn on sync on this device.");
+            app.toast("Couldn't turn sync on.");
           });
         });
         linkCta.classList.remove("fp-btn-primary");
@@ -444,8 +436,8 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
         h("p", {
           class: "fp-muted",
           text: syncedBefore
-            ? "Changes made here stay on this device until you turn sync back on."
-            : "Nothing is sent to the sync server until you link a device.",
+            ? "Changes stay local until you turn sync back on."
+            : "Nothing leaves this device until you link another.",
         }),
       );
       controls.replaceChildren(...children);
@@ -458,7 +450,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
   };
 
   const setStatus = (s: SyncStatus | null) => {
-    statusText.textContent = s ? STATUS_LABEL[s] ?? s : "Sync is not configured — documents are stored on this device only.";
+    statusText.textContent = s ? STATUS_LABEL[s] ?? s : STATUS_LABEL.local;
     dot.dataset.status = s ?? "local";
     renderControls();
   };
@@ -467,11 +459,10 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
 
   const stopSync = async () => {
     const ok = await confirmDialog({
-      title: "Stop syncing on this device?",
+      title: "Stop syncing?",
       message:
-        "This device will stop talking to the sync server. Changes made here will no longer reach your other devices, " +
-        "and their changes won't arrive here, until you turn sync back on. Nothing is deleted: when you turn it back on, " +
-        "this device catches up where it left off.",
+        "Edits on this device will stay local and won't sync with your other devices. " +
+        "Nothing is deleted — turn sync back on anytime to catch up.",
       confirmLabel: "Stop syncing",
     });
     if (!ok || d.closed) return;
@@ -481,7 +472,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
       await app.setSyncEnabled?.(false);
     } catch (err) {
       console.error(err);
-      app.toast("Couldn't turn off sync on this device.");
+      app.toast("Couldn't turn sync off.");
     }
   };
 
@@ -492,7 +483,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
         await app.setSyncEnabled?.(true);
       } catch (err) {
         console.error(err);
-        app.toast("Couldn't turn on sync on this device.");
+        app.toast("Couldn't turn sync on.");
         return;
       }
     }
@@ -509,7 +500,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     });
     const msg = h("span", { class: "fp-inline-msg", role: "status" });
     const copy = btn("Copy link", "primary", async () => {
-      msg.textContent = (await copyText(url, input)) ? "Copied." : "Copy failed — select the link and copy it manually.";
+      msg.textContent = (await copyText(url, input)) ? "Copied." : "Copy failed — select and copy manually.";
     });
     const hide = btn("Hide", "", () => {
       reveal.replaceChildren(showBtn);
@@ -518,8 +509,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     reveal.replaceChildren(
       h("div", { class: "fp-qr-box" }, qrSvg(url, "QR code of the device link")),
       h("div", { class: "fp-row" }, input, copy, hide),
-      h("p", { class: "fp-muted fp-pair-hint", text: "Anyone who sees this link can read all your docs." }),
-      h("p", { class: "fp-muted fp-ios-note", text: "On iPhone, the Home Screen app can't open links — scan this code from inside the app instead." }),
+      h("p", { class: "fp-muted fp-ios-note", text: "On an iPhone Home Screen app, scan this code from inside Foxpad." }),
       msg,
     );
     copy.focus();
@@ -530,7 +520,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     { class: "fp-vault-fp" },
     "Vault fingerprint: ",
     fingerprintEl(vaultFingerprint(app.keys.vaultId)),
-    h("span", { class: "fp-muted", text: " — the same on every linked device." }),
+    h("span", { class: "fp-muted", text: " — same on every linked device." }),
   );
   const previous = h("div", { class: "fp-prev-vault" });
   previous.hidden = true;
@@ -545,17 +535,17 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
       const prev = m.previousVaultKey;
       if (!prev || prev === m.vaultKey || d.closed) return;
       const prevFp = vaultFingerprint((await deriveVaultKeys(fromBase64Url(prev))).vaultId);
-      const sw = btn("Switch back to previous vault…", "", () => void switchBack(app, prev, prevFp));
+      const sw = btn("Switch back…", "", () => void switchBack(app, prev, prevFp));
       previous.append(
         h("h4", { text: "Previous vault" }),
-        h("p", { class: "fp-muted" }, "Before it was linked, this device used vault ", fingerprintEl(prevFp), "."),
+        h("p", { class: "fp-muted" }, "Previously used vault ", fingerprintEl(prevFp), "."),
         h("div", { class: "fp-row" }, sw),
       );
       previous.hidden = false;
     })
     .catch(() => undefined);
 
-  return section("Sync & linked devices", statusRow, fingerprintRow, controls, linkBlock, previous);
+  return section("Sync & devices", statusRow, fingerprintRow, controls, linkBlock, previous);
 }
 
 /** Points this device back at the vault it used before pairing (local copy re-downloaded from the relay). */
@@ -564,9 +554,9 @@ async function switchBack(app: AppContext, prevKey: string, prevFp: string): Pro
   const ok = await confirmDialog({
     title: "Switch back to previous vault?",
     message:
-      `This device will leave the current vault and use vault ${prevFp} again, downloading its documents from the server. ` +
-      "Documents that were merged into the current vault stay in the current vault (on your other devices) and won't be on this device afterwards." +
-      (unsynced ? " Warning: this device has changes that haven't synced yet; they will be lost." : ""),
+      `Switch this device back to vault ${prevFp} and download its documents. ` +
+      "Anything in the current vault stays on your other devices." +
+      (unsynced ? " Unsynced changes on this device will be lost." : ""),
     confirmLabel: "Switch back",
     danger: true,
   });
@@ -611,9 +601,9 @@ export async function buildBackupZip(app: Pick<AppContext, "vault" | "docMarkdow
 
 function backupSection(app: AppContext): HTMLElement {
   const msg = h("p", { class: "fp-inline-msg", role: "status" });
-  const exportBtn = btn("Export all as .zip", "primary", async () => {
+  const exportBtn = btn("Export all (.zip)", "primary", async () => {
     exportBtn.disabled = true;
-    msg.textContent = "Preparing backup…";
+    msg.textContent = "Exporting…";
     try {
       const zip = await buildBackupZip(app);
       downloadBlob(`foxpad-backup-${isoDay()}.zip`, new Blob([zip as BlobPart], { type: "application/zip" }));
@@ -626,7 +616,7 @@ function backupSection(app: AppContext): HTMLElement {
       exportBtn.disabled = false;
     }
   });
-  const importBtn = btn("Import .md files…", "", async () => {
+  const importBtn = btn("Import .md…", "", async () => {
     const files = await pickMarkdownFiles();
     if (!files.length) return;
     importBtn.disabled = true;
@@ -650,12 +640,15 @@ function backupSection(app: AppContext): HTMLElement {
     } finally {
       importBtn.disabled = false;
     }
-    msg.textContent = `Imported ${ok} of ${files.length} file${files.length === 1 ? "" : "s"}.`;
-    if (lastId) app.toast(`Imported ${ok} document${ok === 1 ? "" : "s"}`);
+    msg.textContent =
+      ok === files.length
+        ? `Imported ${ok} document${ok === 1 ? "" : "s"}.`
+        : `Imported ${ok} of ${files.length} files.`;
+    if (lastId) app.toast(`Imported ${ok} document${ok === 1 ? "" : "s"}.`);
   });
   return section(
     "Backup",
-    h("p", { class: "fp-muted", text: "Download every document as Markdown (trashed ones go in a trash/ folder), or import Markdown files." }),
+    h("p", { class: "fp-muted", text: "Export all documents as a Markdown zip (including trash), or import .md files." }),
     h("div", { class: "fp-row" }, exportBtn, importBtn),
     msg,
   );
@@ -665,7 +658,7 @@ function backupSection(app: AppContext): HTMLElement {
 
 function publishingSection(app: AppContext, d: DialogHandle): HTMLElement {
   const list = h("ul", { class: "fp-publish-list" });
-  const empty = h("p", { class: "fp-muted", text: "No published documents. Use “Publish” on a document to share it." });
+  const empty = h("p", { class: "fp-muted", text: "No published documents yet." });
   const msg = h("p", { class: "fp-inline-msg", role: "status" });
   const render = () => {
     const docs = app.vault.listDocs({ includeDeleted: true }).filter((m) => m.publishedSlug);
@@ -684,14 +677,14 @@ function publishedItem(app: AppContext, meta: DocMeta, msg: HTMLElement): HTMLEl
   const title = h("span", { class: "fp-publish-title", text: meta.title + (meta.deletedAt !== null ? " (in trash)" : "") });
   const link = url
     ? h("a", { class: "fp-publish-url", href: url, target: "_blank", rel: "noopener noreferrer", text: url.replace(/#.*$/, meta.publishKind === "private" ? "#…" : "") })
-    : h("span", { class: "fp-muted", text: "(link unavailable on this device)" });
+    : h("span", { class: "fp-muted", text: "Link unavailable" });
   const copy = btn("Copy", "", async () => {
-    if (url) msg.textContent = (await copyText(url)) ? "Link copied." : "Copy failed.";
+    if (url) msg.textContent = (await copyText(url)) ? "Copied." : "Copy failed.";
   });
   copy.disabled = !url;
   const manage = btn("Manage…", "", () => openPublishDialog(app, meta.id));
   const unpub = btn("Unpublish", "danger", async () => {
-    if (!(await confirmDialog({ title: "Unpublish?", message: `“${meta.title}” will no longer be reachable at its link.`, confirmLabel: "Unpublish", danger: true }))) return;
+    if (!(await confirmDialog({ title: "Unpublish?", message: `The link for “${meta.title}” will stop working.`, confirmLabel: "Unpublish", danger: true }))) return;
     unpub.disabled = true;
     try {
       await unpublishDoc(app, meta.id);
@@ -718,9 +711,7 @@ function aboutSection(): HTMLElement {
     h(
       "p",
       { class: "fp-muted" },
-      "Your documents live on your devices and work offline. Sync is end-to-end encrypted: the server only stores ciphertext and never sees your vault key or your documents. ",
-      "Private links are encrypted too — their key stays in the part of the URL after #, which browsers never send to the server. ",
-      "Public pages are the exception: their content is sent to and rendered by the server so anyone can read it.",
+      "Offline-first Markdown editor. Sync and private links are end-to-end encrypted — the server never sees your content or keys. Only public pages are rendered on the server.",
     ),
   );
 }
@@ -731,19 +722,19 @@ function aboutSection(): HTMLElement {
 
 const KIND_INFO: Record<PublishKind, { label: string; desc: string }> = {
   private: {
-    label: "Private link (end-to-end encrypted)",
-    desc: "Encrypted on this device. The decryption key is only in the link (after #), so the server can't read it. Anyone you give the link to can read it.",
+    label: "Private link",
+    desc: "End-to-end encrypted. Anyone with the link can read it; the server cannot.",
   },
   public: {
     label: "Public page",
-    desc: "Anyone with the link can read it. The server renders the page, so its content is visible to the server (Cloudflare).",
+    desc: "Readable by anyone with the link. Content is sent to the server to render.",
   },
 };
 
 export function openPublishDialog(app: AppContext, docId: string): void {
   const initial = app.vault.getMeta(docId);
   if (!initial) {
-    app.toast("Document not found");
+    app.toast("Document not found.");
     return;
   }
   const d = openDialog({ title: "Publish", className: "fp-publish-dialog" });
@@ -756,7 +747,7 @@ export function openPublishDialog(app: AppContext, docId: string): void {
   const run = async (label: string, fn: () => Promise<string>) => {
     if (busy) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      message = "You're offline. Connect to the internet to publish or unpublish.";
+      message = "You're offline. Connect to publish or unpublish.";
       messageKind = "error";
       render();
       return;
@@ -781,8 +772,8 @@ export function openPublishDialog(app: AppContext, docId: string): void {
   const doPublish = (kind: PublishKind) =>
     run("Publishing…", async () => {
       const { url } = await publishDoc(app, docId, kind);
-      await copyText(url).catch(() => false);
-      return kind === "private" ? "Published. Private link ready (copied if your browser allowed it)." : "Published. Link ready (copied if your browser allowed it).";
+      const copied = await copyText(url).catch(() => false);
+      return copied ? "Published — link copied." : "Published.";
     });
 
   const render = () => {
@@ -802,19 +793,19 @@ export function openPublishDialog(app: AppContext, docId: string): void {
       const input = h("input", { class: "fp-input fp-pair-url", type: "text", readonly: true, value: url ?? "", "aria-label": "Published link", spellcheck: "false" });
       const copy = btn("Copy", "", async () => {
         if (!url) return;
-        message = (await copyText(url, input)) ? "Link copied." : "Copy failed — select the link and copy it manually.";
+        message = (await copyText(url, input)) ? "Copied." : "Copy failed — select and copy manually.";
         messageKind = "info";
         render();
       });
       copy.dataset.focusKey = "copy";
       const open = h("a", { class: "fp-btn", href: url ?? "#", target: "_blank", rel: "noopener noreferrer", text: "Open" });
-      const update = btn("Update now", "primary", () => doPublish(meta.publishKind!));
+      const update = btn("Update", "primary", () => doPublish(meta.publishKind!));
       update.dataset.focusKey = "update";
       const unpub = btn("Unpublish", "danger", async () => {
-        if (!(await confirmDialog({ title: "Unpublish?", message: "The link will stop working for everyone.", confirmLabel: "Unpublish", danger: true }))) return;
+        if (!(await confirmDialog({ title: "Unpublish?", message: "This link will stop working.", confirmLabel: "Unpublish", danger: true }))) return;
         await run("Unpublishing…", async () => {
           await unpublishDoc(app, docId);
-          return "Unpublished. The link no longer works.";
+          return "Unpublished.";
         });
       });
       unpub.dataset.focusKey = "unpublish";
@@ -825,14 +816,14 @@ export function openPublishDialog(app: AppContext, docId: string): void {
           { class: "fp-publish-current" },
           h("p", {}, h("span", { class: `fp-badge fp-badge-${meta.publishKind}`, text: meta.publishKind === "public" ? "Public page" : "Private link" }), " Published"),
           h("div", { class: "fp-row" }, input, copy, open),
-          h("p", { class: "fp-muted", text: "Published copies don't change automatically. Use “Update now” after editing." }),
+          h("p", { class: "fp-muted", text: "Edits aren't published automatically. Click Update to publish changes." }),
           h("div", { class: "fp-row" }, update, unpub),
         ),
       );
     }
 
     // Kind chooser
-    const fs = h("fieldset", { class: "fp-field fp-publish-kinds" }, h("legend", { text: isPublished ? "Change link type" : "How do you want to share it?" }));
+    const fs = h("fieldset", { class: "fp-field fp-publish-kinds" }, h("legend", { text: isPublished ? "Link type" : "Share as" }));
     for (const kind of ["private", "public"] as PublishKind[]) {
       const input = h("input", { type: "radio", name: `fp-publish-kind-${docId}`, value: kind });
       input.checked = selected === kind;
@@ -865,7 +856,7 @@ export function openPublishDialog(app: AppContext, docId: string): void {
       sw.dataset.focusKey = "switch";
       sw.disabled = busy;
       children.push(
-        h("p", { class: "fp-warning", text: "Switching creates a new link. The current link will stop working." }),
+        h("p", { class: "fp-warning", text: "This creates a new link and disables the current one." }),
         h("div", { class: "fp-row" }, sw),
       );
     }

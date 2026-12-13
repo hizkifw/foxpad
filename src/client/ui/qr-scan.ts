@@ -43,15 +43,15 @@ async function nativeDetector(): Promise<NativeDetector | null> {
 function cameraError(err: unknown): string {
   const name = (err as { name?: string } | null)?.name;
   if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") {
-    return "Foxpad isn't allowed to use the camera. Allow camera access for this site (on iPhone: Settings → Safari → Camera, or answer the prompt), or paste the link instead.";
+    return "Camera access is blocked. Allow it in your browser settings, or paste the link instead.";
   }
   if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") {
-    return "No camera found on this device. Paste the link instead.";
+    return "No camera found. Paste the link instead.";
   }
   if (name === "NotReadableError" || name === "AbortError") {
-    return "The camera is in use by another app or couldn't start. Close other apps using it and try again, or paste the link instead.";
+    return "Camera is busy or unavailable. Close other apps using it, or paste the link instead.";
   }
-  return "The camera couldn't be started. Paste the link instead.";
+  return "Couldn't start the camera. Paste the link instead.";
 }
 
 /** Opens the scanner. Resolves with the first accepted QR text, `{kind:"paste"}` if the user switched to Paste link, or null. */
@@ -67,7 +67,7 @@ export function scanQrCode(opts: ScanOptions): Promise<ScanResult> {
     video.muted = true;
     video.playsInline = true;
     const frame = h("div", { class: "fp-scan-frame" }, video, h("div", { class: "fp-scan-target", "aria-hidden": "true" }));
-    const msg = h("p", { class: "fp-inline-msg fp-scan-msg", role: "status", "aria-live": "polite", text: "Starting the camera…" });
+    const msg = h("p", { class: "fp-inline-msg fp-scan-msg", role: "status", "aria-live": "polite", text: "Starting camera…" });
     const paste = h("button", { type: "button", class: "fp-btn", text: "Paste link instead" });
     const cancel = h("button", { type: "button", class: "fp-btn", text: "Cancel" });
 
@@ -83,7 +83,7 @@ export function scanQrCode(opts: ScanOptions): Promise<ScanResult> {
       },
     });
     d.body.append(
-      h("p", { class: "fp-muted", text: "On the device that has your docs, open Settings → Sync → Show link, then point this camera at its QR code." }),
+      h("p", { class: "fp-muted", text: "Open Settings → Sync → Show link on your other device, then scan the QR code." }),
       frame,
       msg,
     );
@@ -113,8 +113,8 @@ export function scanQrCode(opts: ScanOptions): Promise<ScanResult> {
       if (!navigator.mediaDevices?.getUserMedia) {
         fail(
           window.isSecureContext
-            ? "This browser can't use the camera here. Paste the link instead."
-            : "The camera only works over HTTPS. Paste the link instead.",
+            ? "Camera unavailable in this browser. Paste the link instead."
+            : "Camera requires HTTPS. Paste the link instead.",
         );
         return;
       }
@@ -142,13 +142,13 @@ export function scanQrCode(opts: ScanOptions): Promise<ScanResult> {
           decodeQR = (await import("qr/decode.js")).default;
         } catch (err) {
           console.warn("[foxpad] QR decoder failed to load", err);
-          if (!closed) fail(navigator.onLine === false ? "Scanning needs a connection the first time. Paste the link instead." : "The QR decoder couldn't be loaded. Paste the link instead.");
+          if (!closed) fail(navigator.onLine === false ? "Connect to load the QR scanner, or paste the link instead." : "Couldn't load the QR scanner. Paste the link instead.");
           return;
         }
         const canvas = document.createElement("canvas");
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (!ctx) {
-          fail("This browser can't read camera frames. Paste the link instead.");
+          fail("Camera unavailable in this browser. Paste the link instead.");
           return;
         }
         decode = async (source) => {
@@ -168,7 +168,7 @@ export function scanQrCode(opts: ScanOptions): Promise<ScanResult> {
         };
       }
       if (closed) return;
-      msg.textContent = "Point the camera at the QR code.";
+      msg.textContent = "Point camera at the QR code.";
 
       const tick = async () => {
         if (closed) return;

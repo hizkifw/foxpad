@@ -38,12 +38,12 @@ describe("parsePairingInput (Paste link / scanned QR)", () => {
   });
 
   it("rejects empty input, garbage and other links with a message", () => {
-    expect(err("")).toMatch(/Paste the device link/);
-    expect(err("   ")).toMatch(/Paste the device link/);
-    expect(err("hello world!")).toMatch(/isn't a Foxpad device link/);
-    expect(err("definitely not a link")).toMatch(/isn't a Foxpad device link/);
-    expect(err("https://foxpad.example/")).toMatch(/isn't a Foxpad device link/);
-    expect(err("https://example.com/#share=abc")).toMatch(/isn't a Foxpad device link/);
+    expect(err("")).toMatch(/Paste a device link/);
+    expect(err("   ")).toMatch(/Paste a device link/);
+    expect(err("hello world!")).toMatch(/Not a Foxpad device link/);
+    expect(err("definitely not a link")).toMatch(/Not a Foxpad device link/);
+    expect(err("https://foxpad.example/")).toMatch(/Not a Foxpad device link/);
+    expect(err("https://example.com/#share=abc")).toMatch(/Not a Foxpad device link/);
   });
 
   it("rejects truncated or over-long keys as damaged", () => {

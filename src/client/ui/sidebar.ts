@@ -279,7 +279,7 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
     const show = (items: HTMLElement[]) => {
       swapList(list, items);
       empty.hidden = items.length > 0;
-      empty.textContent = `No documents match “${search.value.trim()}”.`;
+      empty.textContent = `No matches for “${search.value.trim()}”.`;
     };
     // Instant: title matches plus content matches already cached.
     const instant: HTMLElement[] = [];
@@ -357,12 +357,12 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
 /* ---------------- sync status ---------------- */
 
 const STATUS: Record<SyncStatus, { state: "local" | "syncing" | "synced"; label: string; detail: string }> = {
-  local: { state: "local", label: "Local-only", detail: "Sync is off — link a device in Settings to turn it on" },
-  offline: { state: "local", label: "Local-only", detail: "Offline. Changes are saved on this device and will sync when you reconnect." },
-  error: { state: "local", label: "Local-only", detail: "Sync problem. Changes are saved on this device; retrying in the background." },
-  connecting: { state: "syncing", label: "Syncing", detail: "Connecting to the sync server…" },
-  syncing: { state: "syncing", label: "Syncing", detail: "Syncing end-to-end encrypted changes…" },
-  synced: { state: "synced", label: "Synced", detail: "All changes synced (end-to-end encrypted)." },
+  local: { state: "local", label: "Local only", detail: "Sync is off. Link a device in Settings to turn it on." },
+  offline: { state: "local", label: "Local only", detail: "Offline — changes are saved locally and will sync when you reconnect." },
+  error: { state: "local", label: "Local only", detail: "Sync error — saved locally, retrying in the background." },
+  connecting: { state: "syncing", label: "Syncing", detail: "Connecting…" },
+  syncing: { state: "syncing", label: "Syncing", detail: "Syncing encrypted changes…" },
+  synced: { state: "synced", label: "Synced", detail: "All changes synced." },
 };
 
 /** Quiet 3-state sync indicator (Local-only / Syncing / Synced) rendered into `el`. */

@@ -91,6 +91,7 @@ export const ICON = {
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iP(hone|[oa]d)/.test(navigator.platform);
 export const MOD = isMac ? "⌘" : "Ctrl+";
+export const SHIFT = isMac ? "⇧" : "Shift+";
 
 export function relativeTime(ts: number, now = Date.now()): string {
   const s = Math.round((now - ts) / 1000);

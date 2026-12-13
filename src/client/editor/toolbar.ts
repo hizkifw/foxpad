@@ -143,7 +143,7 @@ class LinkPopover {
     const input = doc.createElement("input");
     input.type = "url";
     input.className = "fp-link-input";
-    input.placeholder = "Paste or type a link";
+    input.placeholder = "Paste or enter a URL";
     input.setAttribute("aria-label", "Link URL");
     input.spellcheck = false;
     const apply = doc.createElement("button");

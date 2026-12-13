@@ -31,12 +31,12 @@ export function openLinkChooser(app: LinkApp): void {
     openPasteLink(app);
   });
   d.body.append(
-    h("p", { text: "Use the same documents here as on your other device, synced end-to-end encrypted." }),
+    h("p", { text: "Sync your documents end-to-end encrypted with another device." }),
     h(
       "ol",
       { class: "fp-linkdev-steps" },
-      h("li", {}, "On the device that has your docs, open ", h("strong", { text: "Settings → Sync → Show link" }), "."),
-      h("li", { text: "On this device, scan its QR code or paste the link." }),
+      h("li", {}, "Open ", h("strong", { text: "Settings → Sync → Show link" }), " on your other device."),
+      h("li", { text: "Scan the QR code or paste the link here." }),
     ),
     h("div", { class: "fp-row" }, scan, paste),
   );
@@ -71,7 +71,7 @@ export function openPasteLink(app: LinkApp): void {
       try {
         input.value = (await navigator.clipboard.readText()).trim();
       } catch {
-        setError("Couldn't read the clipboard. Long-press (or right-click) the field and choose Paste.");
+        setError("Couldn't read clipboard — paste into the field manually.");
         input.focus();
         return;
       }
@@ -81,7 +81,7 @@ export function openPasteLink(app: LinkApp): void {
     row.append(pasteBtn);
   }
   form.append(
-    h("p", { class: "fp-muted", text: "On the device that has your docs, open Settings → Sync → Show link, copy the link and paste it here." }),
+    h("p", { class: "fp-muted", text: "Copy the link from Settings → Sync → Show link on your other device." }),
     row,
     msg,
   );
@@ -117,15 +117,15 @@ export async function startScan(app: LinkApp): Promise<void> {
     console.warn("[foxpad] couldn't load the QR scanner", err);
     app.toast(
       navigator.onLine === false
-        ? "Scanning needs a connection the first time. Use Paste link instead."
-        : "Couldn't load the QR scanner. Use Paste link instead.",
+        ? "Connect to load the QR scanner, or paste the link instead."
+        : "Couldn't load the QR scanner. Paste the link instead.",
     );
     return;
   }
   const res = await mod.scanQrCode({
     check(text) {
       const r = parsePairingInput(text);
-      if (!r.ok) return "That QR code isn't a Foxpad device link.";
+      if (!r.ok) return "Not a Foxpad device link.";
       if (isCurrentVault(app, r.key)) return ALREADY_LINKED;
       return null;
     },

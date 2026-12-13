@@ -8,7 +8,7 @@
       content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="referrer" content="no-referrer" />
-    <meta name="description" content="Foxpad — an offline-first, end-to-end encrypted Markdown editor." />
+    <meta name="description" content="Offline-first Markdown editor with optional end-to-end encrypted sync." />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#1c1b1a" media="(prefers-color-scheme: dark)" />
@@ -19,7 +19,7 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Foxpad" />
     <meta property="og:title" content="Foxpad — calm, private Markdown docs" />
-    <meta property="og:description" content="A minimal Markdown editor that works offline and syncs end-to-end encrypted across your devices." />
+    <meta property="og:description" content="A minimal Markdown editor that works offline, with optional end-to-end encrypted sync." />
     <meta property="og:url" content="https://foxpad.ragtag.workers.dev/" />
     <meta property="og:image" content="https://foxpad.ragtag.workers.dev/og-image.jpg" />
     <meta property="og:image:type" content="image/jpeg" />
@@ -28,7 +28,7 @@
     <meta property="og:image:alt" content="The Foxpad editor in a macOS window, next to the tagline “Calm, private docs that live on your device.”" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Foxpad — calm, private Markdown docs" />
-    <meta name="twitter:description" content="A minimal Markdown editor that works offline and syncs end-to-end encrypted across your devices." />
+    <meta name="twitter:description" content="A minimal Markdown editor that works offline, with optional end-to-end encrypted sync." />
     <meta name="twitter:image" content="https://foxpad.ragtag.workers.dev/og-image.jpg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
@@ -58,7 +58,7 @@
         </header>
         <div class="fp-scroll" id="fp-scroll">
           <p class="fp-linkdev-hint" id="fp-link-hint" hidden>
-            Already use Foxpad on another device? <button type="button" class="fp-linkdev-hint-btn">Link it</button>
+            Use Foxpad on another device? <button type="button" class="fp-linkdev-hint-btn">Link it</button>
           </p>
           <article class="fp-page" id="fp-page" hidden>
             <h1 class="fp-print-title" id="fp-print-title" aria-hidden="true"></h1>
@@ -66,7 +66,7 @@
             <div class="fp-editor" id="fp-editor"></div>
           </article>
           <div class="fp-empty" id="fp-empty" hidden>
-            <p class="fp-empty-text" id="fp-empty-text">No document open.</p>
+            <p class="fp-empty-text" id="fp-empty-text">No documents yet.</p>
             <button type="button" class="fp-btn fp-btn-primary" id="fp-empty-new">New document</button>
           </div>
           <p class="fp-loading" id="fp-loading">Loading…</p>
@@ -75,6 +75,6 @@
     </div>
     <div class="fp-toasts" id="fp-toasts" role="status" aria-live="polite"></div>
     <div class="fp-drop-hint" aria-hidden="true">Drop Markdown files to import</div>
-    <noscript><p class="fp-noscript">Foxpad needs JavaScript to run.</p></noscript>
+    <noscript><p class="fp-noscript">Foxpad requires JavaScript.</p></noscript>
   </body>
 </html>

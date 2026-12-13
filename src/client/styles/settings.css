@@ -221,10 +221,6 @@
 .fp-pair-fp {
   line-height: 1.7;
 }
-.fp-pair-hint {
-  margin: 6px 0 0;
-  font-size: 0.875rem;
-}
 
 /* Link another device: section copy (dialogs: link-device.css, qr-scan.css) */
 .fp-settings-section h5 {

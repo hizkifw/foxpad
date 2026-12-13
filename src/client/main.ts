@@ -95,7 +95,7 @@ function registerServiceWorker(toast: Shell["toast"]): void {
   if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
   const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (hadController) toast("Foxpad was updated.", { action: { label: "Reload", run: () => location.reload() } });
+    if (hadController) toast("Update ready.", { action: { label: "Reload", run: () => location.reload() } });
   });
   addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => console.warn("SW registration failed", err));
@@ -284,7 +284,7 @@ async function boot(
     vault.onError(() => {
       if (Date.now() - lastStorageToast < 30_000) return;
       lastStorageToast = Date.now();
-      toast("Couldn't save to this device's storage. Keep this tab open; Foxpad will keep retrying.", { timeout: 10_000 });
+      toast("Couldn't save locally. Keep this tab open while Foxpad retries.", { timeout: 10_000 });
     });
     try {
       if (pendingSyncRequest !== null) await db.setMeta({ syncEnabled: pendingSyncRequest });
@@ -358,7 +358,7 @@ async function boot(
     if (role !== "follower") return executeVaultChange(op);
     channel?.postMessage({ t: "vault-op", op } satisfies TabMessage);
     await new Promise((r) => setTimeout(r, 10_000));
-    toast("Couldn't reach the Foxpad tab that manages this device's storage. Close other Foxpad tabs and try again.");
+    toast("Couldn't reach another Foxpad tab. Close other Foxpad tabs and try again.");
   }
 
   /* ---------- DOM ---------- */
@@ -422,7 +422,7 @@ async function boot(
     const shown = title === UNTITLED ? "" : title;
     if (titleEl.value !== shown) titleEl.value = shown;
     printTitle.textContent = title;
-    document.title = `${title} – Foxpad`;
+    document.title = `${title} — Foxpad`;
     autosizeTitle();
   }
 
@@ -486,7 +486,7 @@ async function boot(
       }
       const next = vault.listDocs()[0];
       if (next) await doOpen(next.id, false);
-      else showEmpty("No documents. Create one to start writing.");
+      else showEmpty("No documents yet.");
     }).catch(console.error);
   }
 
@@ -520,7 +520,7 @@ async function boot(
     if (title !== UNTITLED) autoTitles.delete(id);
     if (vault.getMeta(id)?.title !== title) vault.updateMeta(id, { title });
     printTitle.textContent = title;
-    document.title = `${title} – Foxpad`;
+    document.title = `${title} — Foxpad`;
   }
   titleEl.addEventListener("input", () => {
     if (current) autoTitles.delete(current.id);
@@ -622,7 +622,7 @@ async function boot(
     for (const m of purged) await vault.purgeDoc(m.id);
     if (stillLive.length) {
       const which = stillLive.length === 1 ? quoted(stillLive[0]) : `${stillLive.length} published documents`;
-      toast(`Couldn't unpublish ${which} before deleting. Its public link may still be live.`, { timeout: 12_000 });
+      toast(`Couldn't unpublish ${which} before deleting. ${stillLive.length === 1 ? "The link" : "Those links"} may still be live.`, { timeout: 12_000 });
     }
     return purged;
   }
@@ -644,7 +644,7 @@ async function boot(
 
   const onLoadError = (err: unknown) => {
     console.error(err);
-    toast("Couldn't load that panel. Check your connection and try again.");
+    toast("Couldn't load panel. Check your connection and try again.");
   };
 
   const shell: Shell = {
@@ -716,8 +716,8 @@ async function boot(
         let unpublish = false;
         if (meta.publishedSlug) {
           const choice = await choiceDialog<"yes" | "no">({
-            title: "Unpublish it too?",
-            message: `“${title}” is published. Unpublish it too, so its link stops working?`,
+            title: "Unpublish document?",
+            message: `“${title}” is currently published. Unpublish it as well?`,
             choices: [
               { value: "no", label: "Keep published" },
               { value: "yes", label: "Unpublish", variant: "primary" },
@@ -745,7 +745,7 @@ async function boot(
           } catch (err) {
             console.warn("[foxpad] unpublish failed", err);
             toast(`Couldn't unpublish “${title}”: ${(err as Error)?.message || "unknown error"}`, {
-              action: { label: "Publishing…", run: () => shell.openPublish(id) },
+              action: { label: "Publish…", run: () => shell.openPublish(id) },
             });
           }
         }
@@ -757,14 +757,14 @@ async function boot(
       const ok = await confirmDialog({
         title: "Delete forever?",
         message:
-          `Permanently delete ${quoted(meta.title)}? This removes it from all your linked devices and can't be undone.` +
-          (meta.publishedSlug ? " It will be unpublished too." : ""),
+          `Permanently delete ${quoted(meta.title)}? This can't be undone and removes it from all linked devices.` +
+          (meta.publishedSlug ? " It will also be unpublished." : ""),
         confirmLabel: "Delete forever",
         danger: true,
       });
       if (!ok) return false;
       const done = await purgeDocs([id]);
-      if (done.length) toast(`Deleted ${quoted(meta.title)} forever.`);
+      if (done.length) toast(`Deleted ${quoted(meta.title)}.`);
       return done.length > 0;
     },
     async emptyTrash() {
@@ -773,13 +773,13 @@ async function boot(
       const what = ids.length === 1 ? "1 document" : `${ids.length} documents`;
       const ok = await confirmDialog({
         title: "Empty trash?",
-        message: `Permanently delete ${what}? This removes ${ids.length === 1 ? "it" : "them"} from all your linked devices and can't be undone.`,
+        message: `Permanently delete ${what}? This can't be undone and removes ${ids.length === 1 ? "it" : "them"} from all linked devices.`,
         confirmLabel: "Empty trash",
         danger: true,
       });
       if (!ok) return false;
       const done = await purgeDocs(ids);
-      if (done.length) toast(done.length === 1 ? "Deleted 1 document forever." : `Deleted ${done.length} documents forever.`);
+      if (done.length) toast(done.length === 1 ? "Deleted 1 document." : `Deleted ${done.length} documents.`);
       return done.length > 0;
     },
     restoreDoc(id) {
@@ -810,15 +810,15 @@ async function boot(
   const hasDoc = () => !!current;
   registerCommand({ id: "new", title: "New document", keywords: "create add", run: () => shell.newDoc() });
   registerCommand({ id: "sidebar", title: "Toggle sidebar", shortcut: `${MOD}\\`, run: () => toggleSidebar() });
-  registerCommand({ id: "theme", title: "Toggle dark / light theme", keywords: "appearance mode", run: () => shell.toggleTheme() });
-  registerCommand({ id: "search", title: "Search documents in sidebar", keywords: "find filter", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
-  registerCommand({ id: "import", title: "Import Markdown files…", keywords: "open upload md", run: () => shell.importMarkdown() });
-  registerCommand({ id: "export", title: "Export current document as .md", keywords: "download markdown save", when: hasDoc, run: () => shell.exportDoc(current!.id) });
-  registerCommand({ id: "export-all", title: "Export all documents (.zip)…", keywords: "backup download", run: () => shell.openSettings() });
-  registerCommand({ id: "print", title: "Print / Save as PDF", keywords: "pdf", run: () => shell.print() });
-  registerCommand({ id: "publish", title: "Publish current document…", keywords: "share link", when: hasDoc, run: () => shell.openPublish(current!.id) });
-  registerCommand({ id: "rename", title: "Rename current document", keywords: "title", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
-  registerCommand({ id: "delete", title: "Move current document to trash", keywords: "delete remove", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
+  registerCommand({ id: "theme", title: "Toggle theme", keywords: "dark light appearance mode", run: () => shell.toggleTheme() });
+  registerCommand({ id: "search", title: "Search documents", keywords: "find filter sidebar", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
+  registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });
+  registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });
+  registerCommand({ id: "export-all", title: "Export all (.zip)…", keywords: "backup download documents", run: () => shell.openSettings() });
+  registerCommand({ id: "print", title: "Print / Save PDF", keywords: "pdf", run: () => shell.print() });
+  registerCommand({ id: "publish", title: "Publish…", keywords: "share link current", when: hasDoc, run: () => shell.openPublish(current!.id) });
+  registerCommand({ id: "rename", title: "Rename document", keywords: "title current", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
+  registerCommand({ id: "delete", title: "Move to trash", keywords: "delete remove current", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
   registerCommand({ id: "empty-trash", title: "Empty trash…", keywords: "delete forever permanently purge", when: () => trashedDocs().length > 0, run: () => void shell.emptyTrash() });
   registerCommand({ id: "settings", title: "Settings", keywords: "preferences sync device link font theme", run: () => shell.openSettings() });
   /** "Link this device…": pairing started from inside the app (an installed iPhone app can't open device links). */
@@ -862,7 +862,7 @@ async function boot(
         // Everything is saved continuously; just flush and swallow the browser's "Save page" dialog.
         e.preventDefault();
         commitTitleNow();
-        void vault.flush().then(() => toast("All changes are saved on this device."));
+        void vault.flush().then(() => toast("Saved locally."));
       }
     },
     true,
@@ -873,7 +873,7 @@ async function boot(
 
   /* ---------- device link ---------- */
   // Same confirmation flow as Settings → Sync → Scan QR code / Paste link (settings.ts linkDevice).
-  if (pairHash) await (await loadSettings()).linkDevice(shell, pairHash, () => showEmpty("Linking this device…"));
+  if (pairHash) await (await loadSettings()).linkDevice(shell, pairHash, () => showEmpty("Linking device…"));
 
   /* ---------- initial document ---------- */
   document.getElementById("fp-loading")?.remove();
@@ -890,7 +890,7 @@ async function boot(
     if (!refs.has(id)) vault.closeDoc(id);
     await openDoc(id);
   } else {
-    showEmpty(meta.syncedOnce || meta.lastSeenSeq ? "No documents. Create one to start writing." : "Waiting for documents from your other device…");
+    showEmpty(meta.syncedOnce || meta.lastSeenSeq ? "No documents yet." : "Syncing documents…");
   }
   // Catalog changes that arrived from sync while booting are handled now.
   booted = true;

@@ -82,13 +82,13 @@ function showMessage(title: string, detail: string): void {
 async function run(): Promise<void> {
   const m = /^\/s\/([A-Za-z0-9_-]{10,64})\/?$/.exec(location.pathname);
   if (!m) {
-    showMessage("Not found", "This doesn't look like a Foxpad share link.");
+    showMessage("Not found", "Not a valid Foxpad link.");
     return;
   }
   const slug = m[1];
   const keyStr = location.hash.replace(/^#/, "");
   if (!keyStr) {
-    showMessage("Missing key", "This link is missing its decryption key (the part after #). Ask the sender for the full link.");
+    showMessage("Missing key", "This link is missing its decryption key. Ask the sender for the full URL.");
     return;
   }
   let key: CryptoKey;
@@ -97,7 +97,7 @@ async function run(): Promise<void> {
     if (raw.length !== 32) throw new Error("bad key length");
     key = await importAesKey(raw);
   } catch {
-    showMessage("Invalid key", "The decryption key in this link is damaged. Ask the sender for the full link.");
+    showMessage("Invalid key", "The decryption key in this link is invalid. Ask the sender for the full URL.");
     return;
   }
 
@@ -105,7 +105,7 @@ async function run(): Promise<void> {
   try {
     res = await fetch(`/api/share/${encodeURIComponent(slug)}`, { credentials: "omit", cache: "no-store" });
   } catch {
-    showMessage("Couldn't load", "The document couldn't be loaded. Check your connection and try again.");
+    showMessage("Couldn't load", "Couldn't load document. Check your connection and try again.");
     return;
   }
   if (res.status === 404) {
@@ -113,7 +113,7 @@ async function run(): Promise<void> {
     return;
   }
   if (!res.ok) {
-    showMessage("Couldn't load", `The server returned an error (${res.status}). Try again later.`);
+    showMessage("Couldn't load", `Server error (${res.status}). Try again later.`);
     return;
   }
 
@@ -123,7 +123,7 @@ async function run(): Promise<void> {
     const plain = await openEnvelope(key, fromBase64Url(ciphertext), new TextEncoder().encode(`share:${slug}`));
     doc = JSON.parse(new TextDecoder().decode(plain));
   } catch {
-    showMessage("Can't decrypt", "This document couldn't be decrypted. The link may be incomplete or out of date.");
+    showMessage("Can't decrypt", "This document couldn't be decrypted. The link may be incomplete or outdated.");
     return;
   }
   const title = typeof doc.title === "string" && doc.title.trim() ? doc.title : "Untitled";

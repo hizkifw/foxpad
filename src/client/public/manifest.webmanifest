@@ -1,7 +1,7 @@
 {
   "name": "Foxpad",
   "short_name": "Foxpad",
-  "description": "Offline-first, end-to-end encrypted Markdown documents.",
+  "description": "Offline-first Markdown editor with optional end-to-end encrypted sync.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

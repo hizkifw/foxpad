@@ -1,7 +1,7 @@
 {
   "name": "foxpad",
   "version": "1.0.0",
-  "description": "Offline-first E2EE GFM document editor",
+  "description": "Offline-first Markdown editor with optional end-to-end encrypted sync",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

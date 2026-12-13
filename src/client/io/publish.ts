@@ -51,7 +51,7 @@ async function call(opts: PublishOptions | undefined, path: string, init: Reques
   } catch {
     const offline = typeof navigator !== "undefined" && navigator.onLine === false;
     throw new PublishError(
-      offline ? "You're offline. Connect to the internet to publish." : "Couldn't reach the server. Try again.",
+      offline ? "You're offline. Connect to publish." : "Couldn't reach the server. Try again.",
     );
   }
 }
@@ -66,9 +66,9 @@ async function errorFrom(res: Response): Promise<PublishError> {
   }
   const msg =
     res.status === 403
-      ? "The server refused this change (this link is managed by a different token)."
+      ? "Couldn't update this link — it belongs to another vault."
       : res.status === 413
-        ? "This document is too large to publish (limit 1 MB)."
+        ? "Document exceeds the 1 MB publish limit."
         : `Server error ${res.status}${detail ? `: ${detail}` : ""}`;
   return new PublishError(msg, res.status);
 }

@@ -5,40 +5,36 @@
 import * as Y from "yjs";
 import { markdownIntoYDoc } from "./io/markdown-io";
 import { FRAGMENT, fragmentText, type Vault } from "./storage/vault";
-import { MOD } from "./ui/shell";
+import { MOD, SHIFT } from "./ui/shell";
 
 export const WELCOME_TITLE = "Welcome to Foxpad";
 
-export const WELCOME_MD = `Foxpad is a calm place to write. Everything is **Markdown** under the hood, saved on this device as you type, and synced *end-to-end encrypted* between your devices.
+export const WELCOME_MD = `Write in **Markdown** without the clutter. Everything saves locally as you type and works offline. Link another device in **Settings** to sync *end-to-end encrypted*.
 
-## What you can do
+- **Bold**, *italic*, ~~strikethrough~~, \`code\`, and [links](https://github.github.com/gfm/)
+- Headings, quotes, lists, checklists, tables, and code blocks
+- Drop \`.md\` files anywhere on the window to import
 
-- **Bold**, *italic*, ~~strikethrough~~, \`inline code\` and [links](https://github.github.com/gfm/)
-- Headings, quotes, lists and checklists
-- Tables and fenced code blocks
-
-### A checklist
+## Getting started
 
 - [x] Open Foxpad
-- [ ] Write something
-- [ ] Link another device from **Settings**
+- [ ] Create a document
+- [ ] Link another device in **Settings**
 
-### A table
+## Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | ${MOD}B / ${MOD}I | Bold / italic |
-| ${MOD}K | Insert link (in the editor) |
-| ${MOD}P or ${MOD}Shift+K | Command palette |
+| ${MOD}K | Insert link |
+| ${MOD}P or ${MOD}${SHIFT}K | Command palette |
 | ${MOD}\\ | Toggle sidebar |
 
-> Tip: type \`# \`, \`- \`, \`1. \`, \`[ ] \` or \`\`\`\` \`\`\` \`\`\`\` at the start of a line to format as you go.
+> Type \`# \`, \`- \`, \`1. \`, \`[ ] \`, or \`\`\`\` \`\`\` \`\`\`\` at the start of a line to format as you go.
 
 \`\`\`js
-console.log("Hello from Foxpad");
+console.log("Hello, Foxpad");
 \`\`\`
-
-Drop \`.md\` files anywhere on the window to import them.
 `;
 
 let templateText: string | null = null;

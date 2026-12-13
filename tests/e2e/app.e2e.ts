@@ -318,26 +318,26 @@ async function phase1(): Promise<void> {
     p = await openApp(ctx);
     await until(async () => (await titleOf(p)) === "Welcome to Foxpad", "welcome title");
     const text = await editorText(p);
-    assert(text.includes("Foxpad is a calm place to write"), "welcome body");
+    assert(text.includes("Write in Markdown without the clutter"), "welcome body");
     assert(!/^Welcome to Foxpad/.test(text.trim()), "welcome heading duplicated in body");
     eq(JSON.stringify(await sidebarTitles(p)), JSON.stringify(["Welcome to Foxpad"]), "sidebar");
     await shot(p, "01-welcome-light");
     // Local-only by default: no connection to the sync relay at all.
     eq(await syncOf(p), "local", "sync status");
-    eq(await p.locator("#fp-status").innerText(), "Local-only", "status label");
-    eq(await p.locator("#fp-status").getAttribute("title"), "Sync is off — link a device in Settings to turn it on", "status tooltip");
+    eq(await p.locator("#fp-status").innerText(), "Local only", "status label");
+    eq(await p.locator("#fp-status").getAttribute("title"), "Sync is off. Link a device in Settings to turn it on.", "status tooltip");
     await p.waitForTimeout(1000);
     assertNoSync(ctx, "first launch");
   });
 
   await scenario("Settings → Sync: off on this device, 'Link a device…' call to action", async () => {
     await openSyncSettings(p);
-    const sec = p.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
-    assert((await sec.locator(".fp-sync-status").innerText()).includes("Sync: off on this device"), "sync off text");
+    const sec = p.locator(".fp-settings-section", { hasText: "Sync & devices" });
+    assert((await sec.locator(".fp-sync-status").innerText()).includes("Off — documents stay on this device"), "sync off text");
     assert(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(await sec.locator(".fp-vault-fp .fp-fingerprint").innerText()), "fingerprint shown");
     assert(await sec.locator("button:has-text('Link a device…')").isVisible(), "Link a device CTA");
     eq(await sec.locator("button:has-text('Show link')").isVisible(), false, "Show link hidden behind the CTA");
-    eq(await sec.locator("button:has-text('Turn sync back on')").count(), 0, "no 'Turn sync back on' on a never-synced device");
+    eq(await sec.locator("button:has-text('Turn sync on')").count(), 0, "no 'Turn sync on' on a never-synced device");
     eq(await sec.locator("button:has-text('Stop syncing')").count(), 0, "no 'Stop syncing' while off");
     await sec.locator("button:has-text('Link a device…')").click();
     assert(await sec.locator(".fp-warning", { hasText: "Keep this link private" }).isVisible(), "warning shown");
@@ -596,7 +596,7 @@ async function phase1(): Promise<void> {
     await p.keyboard.press("Enter");
     const dlg = p.locator(".fp-dialog", { hasText: "Delete forever?" });
     await dlg.waitFor();
-    assert((await dlg.innerText()).includes("Permanently delete “Purge one”? This removes it from all your linked devices and can't be undone."), `dialog text: ${await dlg.innerText()}`);
+    assert((await dlg.innerText()).includes("Permanently delete “Purge one”? This can't be undone and removes it from all linked devices."), `dialog text: ${await dlg.innerText()}`);
     eq(await p.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
     await shot(p, "18-delete-forever-confirm");
     await p.keyboard.press("Enter");
@@ -612,7 +612,7 @@ async function phase1(): Promise<void> {
     await p.click(".fp-trash-empty");
     const dlg2 = p.locator(".fp-dialog", { hasText: "Empty trash?" });
     await dlg2.waitFor();
-    assert((await dlg2.innerText()).includes("Permanently delete 2 documents? This removes them from all your linked devices and can't be undone."), `dialog text: ${await dlg2.innerText()}`);
+    assert((await dlg2.innerText()).includes("Permanently delete 2 documents? This can't be undone and removes them from all linked devices."), `dialog text: ${await dlg2.innerText()}`);
     eq(await p.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
     await shot(p, "19-empty-trash-confirm");
     await dlg2.locator("button:has-text('Empty trash')").click();
@@ -650,7 +650,7 @@ async function pairingUrl(p: Page): Promise<string> {
   const cta = p.locator(".fp-settings button:has-text('Link a device…')");
   if (await cta.isVisible()) await cta.click();
   await p.click(".fp-settings button:has-text('Show link')");
-  assert((await p.locator(".fp-settings .fp-pair-hint").innerText()).includes("Anyone who sees this link"), "link hint");
+  assert((await p.locator(".fp-settings .fp-warning").innerText()).includes("Keep this link private"), "link warning");
   const svg = p.locator(".fp-qr-box svg.fp-qr");
   await svg.waitFor();
   const box = await svg.boundingBox();
@@ -700,14 +700,14 @@ async function phase2(): Promise<void> {
     const dlg = b.locator(".fp-pair-dialog");
     await dlg.waitFor({ timeout: 10_000 });
     eq(new URL(b.url()).hash, "", "hash stripped before prompt");
-    assert((await dlg.innerText()).includes("Only continue if you created this link yourself"), "warning text");
+    assert((await dlg.innerText()).includes("Only continue if you created this link."), "warning text");
     eq(await dlg.locator(".fp-fingerprint").innerText(), fingerprintA, "fingerprint matches device A");
     eq(await b.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused by default");
     eq(await dlg.locator(".fp-btn-primary").count(), 0, "no primary (pre-selected) action");
     eq(await dlg.locator("button:has-text('Merge')").count(), 0, "no merge choice on an empty device");
     await shot(b, "12a-pair-prompt-empty");
     assertNoSync(B, "device B before confirming the link");
-    await dlg.locator("button:has-text('Link this device')").click();
+    await dlg.locator("button:has-text('Link device')").click();
     await b.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
     await until(() => traffic(B).sockets > 0, "B connects to the relay after confirming");
     await until(async () => (await docSet(b)) === (await docSet(a)), "B has A's docs", 20_000);
@@ -745,8 +745,8 @@ async function phase2(): Promise<void> {
     // C's previous vault was local-only (never uploaded): nothing to switch back to.
     await openSyncSettings(c);
     await c.waitForTimeout(300);
-    eq(await c.locator(".fp-settings button:has-text('Switch back to previous vault')").count(), 0, "no switch-back to a never-synced vault");
-    assert(await c.locator(".fp-settings button:has-text('Stop syncing on this device')").isVisible(), "C syncs after Merge");
+    eq(await c.locator(".fp-settings button:has-text('Switch back')").count(), 0, "no switch-back to a never-synced vault");
+    assert(await c.locator(".fp-settings button:has-text('Stop syncing')").isVisible(), "C syncs after Merge");
     await c.keyboard.press("Escape");
   });
 
@@ -792,18 +792,18 @@ async function phase2(): Promise<void> {
     eq((await editorText(b)).trim(), "made by A", "A's offline doc on B");
   });
 
-  await scenario("Stop syncing on B: no traffic, A's edits don't arrive (also after reload); Turn sync back on catches up", async () => {
+  await scenario("Stop syncing on B: no traffic, A's edits don't arrive (also after reload); Turn sync on catches up", async () => {
     await waitSynced(a, b);
     await openSyncSettings(b);
-    await b.click(".fp-settings button:has-text('Stop syncing on this device')");
-    const confirm = b.locator(".fp-dialog:not(.fp-settings)", { hasText: "Stop syncing on this device?" });
+    await b.click(".fp-settings button:has-text('Stop syncing')");
+    const confirm = b.locator(".fp-dialog:not(.fp-settings)", { hasText: "Stop syncing?" });
     await confirm.waitFor();
-    assert((await confirm.innerText()).includes("will no longer reach your other devices"), "confirm explains the consequence");
+    assert((await confirm.innerText()).includes("won't sync with your other devices"), "confirm explains the consequence");
     await confirm.locator("button:has-text('Stop syncing')").click();
     await until(async () => (await syncOf(b)) === "local", "B local-only");
-    const sec = b.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
-    await sec.locator("button:has-text('Turn sync back on')").waitFor();
-    assert((await sec.innerText()).includes("Sync: off on this device"), "settings shows sync off");
+    const sec = b.locator(".fp-settings-section", { hasText: "Sync & devices" });
+    await sec.locator("button:has-text('Turn sync on')").waitFor();
+    assert((await sec.innerText()).includes("Off — documents stay on this device"), "settings shows sync off");
     await b.keyboard.press("Escape");
     const before = { ...traffic(B) };
 
@@ -832,8 +832,8 @@ async function phase2(): Promise<void> {
     assert((await editorText(b)).includes("AFTER-STOP-B"), "B's local edit kept");
 
     await openSyncSettings(b);
-    await b.click(".fp-settings button:has-text('Turn sync back on')");
-    await b.locator(".fp-settings button:has-text('Stop syncing on this device')").waitFor();
+    await b.click(".fp-settings button:has-text('Turn sync on')");
+    await b.locator(".fp-settings button:has-text('Stop syncing')").waitFor();
     await b.keyboard.press("Escape");
     await waitSynced(a, b);
     await openDocByTitle(b, "Shared alpha v2");
@@ -985,7 +985,7 @@ async function phase3(): Promise<void> {
     eq((await fetch(url, { cache: "no-store" })).status, 200, "published");
     await p.locator(".fp-sb-list .fp-doc", { hasText: "Trash pub" }).locator(".fp-doc-more").click();
     await p.click('.fp-menu-item:text("Move to trash")');
-    const dlg = p.locator(".fp-dialog", { hasText: "Unpublish it too?" });
+    const dlg = p.locator(".fp-dialog", { hasText: "Unpublish document?" });
     await dlg.waitFor();
     eq(await p.evaluate(() => document.activeElement?.textContent), "Unpublish", "Unpublish focused by default");
     await dlg.locator("button:has-text('Unpublish')").click();
@@ -995,7 +995,7 @@ async function phase3(): Promise<void> {
 
   await scenario("Settings → Export all (.zip) downloads a valid zip", async () => {
     await p.locator(".fp-sb-head [aria-label=Settings]").click();
-    const [dl] = await Promise.all([p.waitForEvent("download"), p.click(".fp-settings button:has-text('Export all as .zip')")]);
+    const [dl] = await Promise.all([p.waitForEvent("download"), p.click(".fp-settings button:has-text('Export all (.zip)')")]);
     const file = join(work, dl.suggestedFilename());
     await dl.saveAs(file);
     assert(/^foxpad-backup-\d{4}-\d\d-\d\d\.zip$/.test(dl.suggestedFilename()), dl.suggestedFilename());
@@ -1065,7 +1065,7 @@ async function phase4(): Promise<void> {
     eq(await role(t1), "leader", "t1 still leads");
     // The follower's Settings reflect it too.
     await openSyncSettings(t2);
-    await t2.locator(".fp-settings button:has-text('Stop syncing on this device')").waitFor();
+    await t2.locator(".fp-settings button:has-text('Stop syncing')").waitFor();
     await t2.keyboard.press("Escape");
   });
 
@@ -1113,7 +1113,7 @@ async function phase4(): Promise<void> {
     const D = await newContext();
     const d = await D.newPage();
     await d.goto(url);
-    await d.locator(".fp-pair-dialog button:has-text('Link this device')").click();
+    await d.locator(".fp-pair-dialog button:has-text('Link device')").click();
     await d.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
     await until(async () => (await sidebarTitles(d)).includes("After leader closed"), "other device got the doc", 20_000);
     await openDocByTitle(d, "After leader closed");
@@ -1187,10 +1187,10 @@ async function phaseLink(): Promise<void> {
     await waitSynced(a);
     // Show link area explains the iPhone limitation.
     await openSyncSettings(a);
-    const sec = a.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
-    assert((await sec.locator(".fp-linkdev-roles").innerText()).includes("On the new device (or the installed app)"), "role copy");
+    const sec = a.locator(".fp-settings-section", { hasText: "Sync & devices" });
+    assert(await sec.locator("h5", { hasText: "Join from this device" }).isVisible(), "join heading");
     await sec.locator("button:has-text('Show link')").click();
-    assert((await sec.locator(".fp-ios-note").innerText()).includes("Home Screen app can't open links"), "iPhone note");
+    assert((await sec.locator(".fp-ios-note").innerText()).includes("iPhone Home Screen app"), "iPhone note");
     await a.keyboard.press("Escape");
   });
 
@@ -1199,7 +1199,7 @@ async function phaseLink(): Promise<void> {
     await a.locator(".fp-linkdev-dialog button:has-text('Paste link')").click();
     await a.locator(".fp-paste-input").fill(url);
     await a.locator(".fp-paste-dialog button:has-text('Continue')").click();
-    await until(async () => (await a.locator(".fp-paste-dialog [role=alert]").innerText()).includes("already linked to that vault"), "already-linked message");
+    await until(async () => (await a.locator(".fp-paste-dialog [role=alert]").innerText()).includes("Already linked to this vault"), "already-linked message");
     await a.keyboard.press("Escape");
     eq(await a.locator(".fp-pair-dialog").count(), 0, "no pairing prompt");
   });
@@ -1208,14 +1208,14 @@ async function phaseLink(): Promise<void> {
     const b = await openApp(B);
     await until(() => linkHint(b).isVisible(), "first-run hint on B");
     await openSyncSettings(b);
-    const sec = b.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
+    const sec = b.locator(".fp-settings-section", { hasText: "Sync & devices" });
     await sec.locator("button:has-text('Link a device…')").click();
     await sec.locator("button:has-text('Paste link')").click();
     const dlg = b.locator(".fp-paste-dialog");
     await dlg.waitFor();
     await b.locator(".fp-paste-input").fill("definitely not a link");
     await b.keyboard.press("Enter");
-    await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("isn't a Foxpad device link"), "garbage rejected");
+    await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("Not a Foxpad device link"), "garbage rejected");
     eq(await b.locator(".fp-paste-input").getAttribute("aria-invalid"), "true", "aria-invalid");
     await b.locator(".fp-paste-input").fill(url.replace(/.{6}$/, ""));
     await b.keyboard.press("Enter");
@@ -1230,9 +1230,9 @@ async function phaseLink(): Promise<void> {
     await pair.waitFor({ timeout: 10_000 });
     eq(await pair.locator(".fp-fingerprint").innerText(), fingerprintA, "fingerprint matches A");
     eq(await b.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
-    assert((await pair.innerText()).includes("Only continue if you created this link yourself"), "warning");
+    assert((await pair.innerText()).includes("Only continue if you created this link."), "warning");
     await shot(b, "50-paste-link-confirm");
-    await Promise.all([b.waitForEvent("load", { timeout: 15_000 }), pair.locator("button:has-text('Link this device')").click()]);
+    await Promise.all([b.waitForEvent("load", { timeout: 15_000 }), pair.locator("button:has-text('Link device')").click()]);
     await b.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
     await until(async () => (await docSet(b)) === (await docSet(a)), "B has A's docs", 20_000);
     await waitSynced(a, b);
@@ -1272,7 +1272,7 @@ async function phaseLink(): Promise<void> {
     eq(await pair.locator(".fp-fingerprint").innerText(), fingerprintA, "fingerprint matches A");
     eq(await c.evaluate(() => document.activeElement?.textContent), "Cancel", "Cancel focused");
     await shot(c, "51-scan-confirm");
-    await Promise.all([c.waitForEvent("load", { timeout: 15_000 }), pair.locator("button:has-text('Link this device')").click()]);
+    await Promise.all([c.waitForEvent("load", { timeout: 15_000 }), pair.locator("button:has-text('Link device')").click()]);
     await c.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
     await until(async () => (await docSet(c)) === (await docSet(a)), "C has A's docs", 20_000);
     await waitSynced(c);
@@ -1291,7 +1291,7 @@ async function phaseLink(): Promise<void> {
     await runPalette(d, "link this device");
     await d.locator(".fp-linkdev-dialog button:has-text('Scan QR code')").click();
     const scan = d.locator(".fp-scan-dialog");
-    await until(async () => (await scan.locator(".fp-scan-msg").innerText()).includes("isn't allowed to use the camera"), "denied message");
+    await until(async () => (await scan.locator(".fp-scan-msg").innerText()).includes("Camera access is blocked"), "denied message");
     eq(await scan.locator(".fp-scan-frame").isVisible(), false, "no camera preview");
     await scan.locator("button:has-text('Paste link instead')").click();
     await d.locator(".fp-paste-dialog").waitFor();

@@ -5,7 +5,7 @@
  * Class names: fp-palette-backdrop, fp-palette, fp-palette-input, fp-palette-list, fp-palette-item,
  * fp-palette-item-active, fp-palette-kind, fp-palette-title, fp-palette-sub, fp-palette-hint, fp-palette-empty.
  */
-import { MOD, h, snippet, type Shell } from "./shell";
+import { h, snippet, type Shell } from "./shell";
 
 export interface PaletteCommand {
   id: string;
@@ -100,7 +100,7 @@ export function createPalette(shell: Shell): PaletteHandle {
     const listEl = h("ul", { class: "fp-palette-list", id: "fp-palette-list", role: "listbox", "aria-label": "Results" });
     const hint = h("p", {
       class: "fp-palette-hint",
-      text: `↑↓ to navigate · Enter to run · Esc to close — open with ${MOD}K (outside the editor), ${MOD}Shift+K or ${MOD}P`,
+      text: "↑↓ navigate · Enter select · Esc close",
     });
     const panel = h("div", { class: "fp-palette", role: "dialog", "aria-modal": "true", "aria-label": "Command palette" }, input, listEl, hint);
     backdrop = h("div", { class: "fp-palette-backdrop" }, panel);
