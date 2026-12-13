@@ -95,7 +95,55 @@ ul.contains-task-list{list-style:none;padding-left:1.2em}
 footer{margin-top:3rem;color:var(--muted);font-size:.85em}
 `;
 
-function pageHtml(title: string, bodyHtml: string): string {
+/** Plain-text summary of rendered HTML for link previews (OpenGraph / meta description). */
+export function htmlToDescription(html: string, title: string, max = 200): string {
+  let text = html
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Drop a leading heading that just repeats the title.
+  if (title && text.startsWith(title)) text = text.slice(title.length).trim();
+  if (text.length > max) text = text.slice(0, max - 1).replace(/\s+\S*$/, "") + "…";
+  return text;
+}
+
+export interface PageMeta {
+  url: string;
+  description: string;
+  imageUrl: string;
+  modified?: number;
+}
+
+function openGraphTags(title: string, meta: PageMeta): string {
+  const tags: [string, string, string][] = [
+    ["property", "og:type", "article"],
+    ["property", "og:site_name", "Foxpad"],
+    ["property", "og:title", title],
+    ["property", "og:url", meta.url],
+    ["property", "og:image", meta.imageUrl],
+    ["property", "og:image:width", "512"],
+    ["property", "og:image:height", "512"],
+    ["property", "og:image:alt", "Foxpad"],
+    ["name", "twitter:card", "summary"],
+    ["name", "twitter:title", title],
+  ];
+  if (meta.description) {
+    tags.push(["name", "description", meta.description]);
+    tags.push(["property", "og:description", meta.description]);
+    tags.push(["name", "twitter:description", meta.description]);
+  }
+  if (meta.modified) tags.push(["property", "article:modified_time", new Date(meta.modified).toISOString()]);
+  return tags.map(([k, n, v]) => `<meta ${k}="${n}" content="${escapeHtml(v)}">`).join("\n");
+}
+
+function pageHtml(title: string, bodyHtml: string, meta?: PageMeta): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -104,6 +152,7 @@ function pageHtml(title: string, bodyHtml: string): string {
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
 <title>${escapeHtml(title)}</title>
+${meta ? `<link rel="canonical" href="${escapeHtml(meta.url)}">\n${openGraphTags(title, meta)}` : ""}
 <style>${PAGE_CSS}</style>
 </head>
 <body>
@@ -174,7 +223,14 @@ export async function handlePublishRoutes(request: Request, env: Env, url: URL):
     const heading = `<h1>${escapeHtml(title)}</h1>`;
     const body = rec.html.trimStart().startsWith(heading) ? rec.html : `${heading}\n${rec.html}`;
     // Revalidate on every view so an unpublish/update takes effect immediately (no shared/browser cache).
-    return new Response(pageHtml(title, body), {
+    const origin = new URL(request.url).origin;
+    const meta: PageMeta = {
+      url: `${origin}/p/${m[1]}`,
+      description: htmlToDescription(rec.html, title),
+      imageUrl: `${origin}/icon-512.png`,
+      modified: rec.updatedAt,
+    };
+    return new Response(pageHtml(title, body, meta), {
       status: 200,
       headers: pageHeaders("no-cache"),
     });

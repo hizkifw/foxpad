@@ -569,6 +569,30 @@ describe("publish", () => {
     expect((await del(manageToken)).status).toBe(404);
   });
 
+  it("public pages carry OpenGraph tags with escaped title/description", async () => {
+    const slug = rand(12);
+    const manageToken = rand(32);
+    const title = `Fox "notes" <b>&</b>`;
+    const markdown = "# Intro\n\nA *quick* brown fox & friends jump over the \"lazy\" dog.\n\n" + "word ".repeat(80);
+    expect((await publish({ kind: "public", slug, manageToken, title, markdown })).status).toBe(201);
+    const html = await (await fetch(new URL(`/p/${slug}`, base))).text();
+    const head = html.slice(0, html.indexOf("</head>"));
+    const content = (prop: string) =>
+      new RegExp(`<meta (?:property|name)="${prop}" content="([^"]*)">`).exec(head)?.[1];
+    expect(content("og:title")).toBe("Fox &quot;notes&quot; &lt;b&gt;&amp;&lt;/b&gt;");
+    expect(content("og:type")).toBe("article");
+    expect(content("og:url")).toBe(new URL(`/p/${slug}`, base).toString());
+    expect(content("og:image")).toBe(new URL("/icon-512.png", base).toString());
+    expect(content("twitter:card")).toBe("summary");
+    const desc = content("og:description")!;
+    expect(desc.startsWith("Intro A quick brown fox &amp; friends jump over the &quot;lazy&quot; dog.")).toBe(true);
+    expect(desc.length).toBeLessThan(260);
+    expect(desc.endsWith("…")).toBe(true);
+    expect(content("description")).toBe(desc);
+    expect(content("article:modified_time")).toMatch(/^\d{4}-\d\d-\d\dT/);
+    expect(head).not.toContain("<b>");
+  });
+
   it("validates publish requests", async () => {
     const manageToken = rand(32);
     expect((await publish({ kind: "public", slug: "short", manageToken, title: "", markdown: "" })).status).toBe(400);
