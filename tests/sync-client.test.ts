@@ -163,6 +163,38 @@ describe("SyncClient", () => {
     expect(a.client.status).toBe("local");
   });
 
+  it("stop keeps lastSeenSeq + outbox; start resumes where it left off (\"Stop syncing\" / \"Turn sync back on\")", async () => {
+    const key = generateVaultKey();
+    const a = await device(key);
+    const b = await device(key);
+    const id = await a.vault.createDoc({ title: "Resume" });
+    await write(a, id, "before stop");
+    a.client.start();
+    await settled(a);
+    b.client.start();
+    await settled(b);
+    await waitFor(async () => (await b.vault.getDocText(id)) === "before stop");
+
+    a.client.stop();
+    const seqAtStop = (await a.db.getMeta()).lastSeenSeq;
+    expect(seqAtStop).toBeGreaterThan(0);
+    await write(a, id, "while stopped on A");
+    await write(b, id, "from B meanwhile");
+    await a.vault.outboxIdle();
+    expect((await a.db.listOutbox()).length).toBeGreaterThan(0); // kept for the restart
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await b.vault.getDocText(id)).not.toContain("while stopped on A");
+    expect(await a.vault.getDocText(id)).not.toContain("from B meanwhile");
+    const meta = await a.db.getMeta();
+    expect(meta.lastSeenSeq).toBe(seqAtStop);
+    expect(meta.syncedOnce).toBe(true);
+
+    a.client.start();
+    await settled(a);
+    await waitFor(async () => (await a.vault.getDocText(id)).includes("from B meanwhile"), 5000, "A caught up");
+    await waitFor(async () => (await b.vault.getDocText(id)).includes("while stopped on A"), 5000, "B got A's edit");
+  });
+
   it("a second device converges to the first device's docs (catalog + content)", async () => {
     const key = generateVaultKey();
     const a = await device(key);

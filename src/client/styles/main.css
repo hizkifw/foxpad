@@ -690,6 +690,9 @@ body.fp-drop-active .fp-drop-hint { display: flex; }
 }
 @media (min-width: 760px) {
   .fp-scrim { display: none !important; }
+  /* The top-bar toggle handles hide/show on wide screens; the in-sidebar close button is only
+     needed when the sidebar is a drawer covering that toggle. */
+  .fp-sb-close { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

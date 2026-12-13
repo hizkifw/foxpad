@@ -24,7 +24,7 @@ import { FoxpadDB } from "./storage/idb";
 import { Vault } from "./storage/vault";
 import { SyncClient } from "./sync/client";
 import type { SyncStatus, SyncStatusSource } from "./app-context";
-import type { MetaRecord } from "./storage/idb";
+import { syncEnabledOf, type MetaRecord } from "./storage/idb";
 import type { TabLink, VaultWire } from "./storage/vault";
 import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type VaultChange } from "./tabs";
 import { choiceDialog } from "./ui/dialog";
@@ -221,23 +221,83 @@ async function boot(
   let sync: SyncClient | null = null;
   let stopped = false;
 
+  /**
+   * Sync on this device. Only the leader runs a SyncClient, and only while meta.syncEnabled (see syncEnabledOf);
+   * until then the app never contacts the relay. Followers ask the leader via a "meta" message; a request made while
+   * there is momentarily no leader is replayed by this tab if it becomes leader itself.
+   */
+  let syncWanted: boolean | null = null;
+  let pendingSyncRequest: boolean | null = null;
+
+  function setSyncRunning(on: boolean): void {
+    if (stopped) return;
+    syncWanted = on;
+    if (on) {
+      if (!sync) {
+        const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${syncPath(keys.vaultId)}`;
+        sync = new SyncClient({ vault, keys, url: wsUrl });
+        sync.onStatus((s) => {
+          syncStatus.set(s);
+          channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
+        });
+      }
+      sync.start();
+    } else {
+      sync?.stop();
+    }
+    const s = sync?.status ?? "local";
+    syncStatus.set(s);
+    channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
+  }
+
+  /** Leader: persist the switch, then start/stop sync. */
+  async function applySyncEnabled(on: boolean): Promise<void> {
+    await db.setMeta({ syncEnabled: on });
+    setSyncRunning(on);
+  }
+
+  /**
+   * Local-only device that never uploaded this vault: the first sync pushes every doc's full state anyway, so the
+   * outbox is redundant. Drop what's there now so it doesn't grow forever (as SyncClient.fullPush does).
+   */
+  async function pruneRedundantOutbox(): Promise<void> {
+    try {
+      await vault.outboxIdle();
+      const ids = (await db.listOutbox()).map((r) => r.id);
+      if (stopped || syncWanted) return;
+      await db.deleteOutbox(ids);
+    } catch (err) {
+      console.warn("[foxpad] outbox cleanup failed", err);
+    }
+  }
+
+  async function setSyncEnabled(on: boolean): Promise<void> {
+    if (role !== "follower") return applySyncEnabled(on);
+    pendingSyncRequest = on;
+    channel?.postMessage({ t: "meta", patch: { syncEnabled: on } } satisfies TabMessage);
+  }
+
   /** Leader-only work: storage error toasts, sync, answering followers. */
-  function becomeLeaderDuties(): void {
+  async function becomeLeaderDuties(): Promise<void> {
     let lastStorageToast = 0;
     vault.onError(() => {
       if (Date.now() - lastStorageToast < 30_000) return;
       lastStorageToast = Date.now();
       toast("Couldn't save to this device's storage. Keep this tab open; Foxpad will keep retrying.", { timeout: 10_000 });
     });
-    const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${syncPath(keys.vaultId)}`;
-    sync = new SyncClient({ vault, keys, url: wsUrl });
-    sync.onStatus((s) => {
-      syncStatus.set(s);
-      channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
-    });
-    sync.start();
-    syncStatus.set(sync.status);
-    channel?.postMessage({ t: "status", status: sync.status } satisfies TabMessage);
+    try {
+      if (pendingSyncRequest !== null) await db.setMeta({ syncEnabled: pendingSyncRequest });
+      pendingSyncRequest = null;
+      const m = await db.getMeta();
+      const { enabled, migrated } = syncEnabledOf(m);
+      if (migrated) await db.setMeta({ syncEnabled: true }); // device synced before this flag existed
+      // A follower's request may have been handled meanwhile; the latest one wins.
+      setSyncRunning(syncWanted ?? enabled);
+      if (!enabled && !m.syncedOnce) void pruneRedundantOutbox();
+    } catch (err) {
+      console.warn("[foxpad] couldn't read the sync setting", err);
+      setSyncRunning(false);
+    }
   }
 
   channel?.addEventListener("message", (e: MessageEvent<TabMessage>) => {
@@ -245,10 +305,15 @@ async function boot(
     if (!m || stopped) return;
     if (role === "leader") {
       if (m.t === "hello") channel.postMessage({ t: "status", status: syncStatus.status } satisfies TabMessage);
-      else if (m.t === "meta") void db.setMeta(m.patch).catch((err) => console.warn("[foxpad] meta write failed", err));
-      else if (m.t === "vault-op") void executeVaultChange(m.op);
+      else if (m.t === "meta") {
+        const { syncEnabled, ...rest } = m.patch;
+        if (Object.keys(rest).length) void db.setMeta(rest).catch((err) => console.warn("[foxpad] meta write failed", err));
+        if (syncEnabled !== undefined) void applySyncEnabled(syncEnabled).catch((err) => console.warn("[foxpad] sync switch failed", err));
+      } else if (m.t === "vault-op") void executeVaultChange(m.op);
     } else if (role === "follower" && m.t === "status") {
       syncStatus.set(m.status);
+      // The leader acted on our request (or another tab's): nothing left to replay.
+      if (pendingSyncRequest !== null && (m.status === "local") === !pendingSyncRequest) pendingSyncRequest = null;
     }
   });
 
@@ -259,10 +324,10 @@ async function boot(
       await vault.promote();
       role = "leader";
       root.dataset.tabRole = role;
-      becomeLeaderDuties();
+      await becomeLeaderDuties();
     });
   } else {
-    becomeLeaderDuties();
+    await becomeLeaderDuties();
   }
 
   /** Meta (preferences) writes: only the leader writes to IndexedDB. */
@@ -533,6 +598,7 @@ async function boot(
     keys,
     vaultKey,
     sync: syncStatus,
+    setSyncEnabled,
     changeVault,
     texts,
     activeDocId: () => current?.id ?? null,

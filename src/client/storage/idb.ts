@@ -17,6 +17,26 @@ export interface MetaRecord {
   welcomeDocId?: string;
   /** Docs with relay rows this device skipped (undecryptable/invalid); never compacted by this device. */
   taintedDocs?: string[];
+  /**
+   * Whether this device talks to the sync relay at all. Off until the user starts pairing (Show link, or accepting
+   * a device link). Undefined on records written before this flag existed: see `syncEnabledOf`.
+   */
+  syncEnabled?: boolean;
+}
+
+/**
+ * Effective sync switch. Records from before `syncEnabled` existed count as enabled if the device has synced before
+ * (`migrated` tells the leader to persist that).
+ */
+export function syncEnabledOf(meta: MetaRecord): { enabled: boolean; migrated: boolean } {
+  if (meta.syncEnabled !== undefined) return { enabled: meta.syncEnabled, migrated: false };
+  const before = hasSyncedBefore(meta);
+  return { enabled: before, migrated: before };
+}
+
+/** This device has exchanged data with the relay for its current vault at some point. */
+export function hasSyncedBefore(meta: MetaRecord): boolean {
+  return !!meta.syncedOnce || (meta.lastSeenSeq ?? 0) > 0;
 }
 
 export interface OutboxRecord {

@@ -150,3 +150,17 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
 - `Vault.onError(cb)` (storage write failures → toast), `Vault.purgeDoc(id)` (hard delete, used for an untouched Welcome doc before pairing).
 - `handlePairingOnBoot(db, hash)` — the `#pair=` hash is captured and stripped synchronously at the top of `main.ts`; the dialog always confirms and shows the vault fingerprint (also shown in Settings → Sync).
 - Single-writer tabs: `navigator.locks` lock `foxpad-vault` held for the tab's lifetime; BroadcastChannel `foxpad` carries `takeover` / `vault-changed` (`src/client/tabs.ts`).
+
+## Local-only by default (opt-in sync)
+
+- `MetaRecord.syncEnabled?: boolean`; `syncEnabledOf(meta)` / `hasSyncedBefore(meta)` in `idb.ts`. Undefined + device
+  synced before (`syncedOnce` or `lastSeenSeq > 0`) ⇒ enabled, persisted by the leader (migration). Otherwise off.
+- No WebSocket to `/api/sync` until sync is on. It turns on via Settings → Sync “Show link” (set before the QR is
+  shown), via accepting a `#pair=` link (`applyVaultChange` writes `syncEnabled: true` with the new key; switch-back too),
+  or via “Turn sync back on”. “Stop syncing on this device” sets it false and stops `SyncClient`; key, docs,
+  `lastSeenSeq` and outbox are kept, so a restart resumes exactly where it stopped.
+- `AppContext.setSyncEnabled?(on)`: the leader persists the flag and starts/stops its `SyncClient` at runtime; a follower
+  sends `{ t: "meta", patch: { syncEnabled } }` and replays the request if it is promoted before a leader handled it.
+  Status `"local"` (relayed to followers as usual) means sync is off; `#fp-status[data-sync]` carries the exact status.
+- A local-only device that never synced drops its (redundant) outbox at leader boot; the first sync full-pushes anyway.
+- Pairing only keeps `previousVaultKey` (switch back) if the current vault ever reached the relay.

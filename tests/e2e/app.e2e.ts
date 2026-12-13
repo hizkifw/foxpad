@@ -88,8 +88,17 @@ async function until<T>(fn: () => Promise<T> | T, msg: string, timeout = 10_000)
 
 /* ------------------------------------------------------------------ helpers */
 
+/** Traffic to the sync relay (/api/sync WebSockets), per browser context and per page. */
+interface SyncTraffic { sockets: number; framesSent: number; requests: number }
+const ctxTraffic = new WeakMap<BrowserContext, SyncTraffic>();
+const pageTraffic = new WeakMap<Page, SyncTraffic>();
+const zeroTraffic = (): SyncTraffic => ({ sockets: 0, framesSent: 0, requests: 0 });
+const traffic = (x: BrowserContext | Page): SyncTraffic =>
+  ("newPage" in x ? ctxTraffic.get(x) : pageTraffic.get(x)) ?? zeroTraffic();
+
 async function newContext(opts: Parameters<Browser["newContext"]>[0] = {}): Promise<BrowserContext> {
   const ctx = await browser.newContext({ acceptDownloads: true, ...opts });
+  ctxTraffic.set(ctx, zeroTraffic());
   await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: BASE });
   ctx.on("page", watchPage);
   return ctx;
@@ -104,6 +113,23 @@ function watchPage(p: Page): void {
   };
   p.on("console", (m) => m.type() === "error" && pageErrors.push(`[${tag()}] console.error: ${m.text()}`));
   p.on("pageerror", (e) => pageErrors.push(`[${tag()}] pageerror: ${e.message}`));
+  const pt = zeroTraffic();
+  pageTraffic.set(p, pt);
+  const counters = () => [pt, ctxTraffic.get(p.context())].filter((t): t is SyncTraffic => !!t);
+  p.on("websocket", (ws) => {
+    if (!ws.url().includes("/api/sync")) return;
+    for (const t of counters()) t.sockets++;
+    ws.on("framesent", () => counters().forEach((t) => t.framesSent++));
+  });
+  p.on("request", (r) => {
+    if (r.url().includes("/api/sync")) for (const t of counters()) t.requests++;
+  });
+}
+
+/** Asserts that nothing in `x` ever contacted the sync relay. */
+function assertNoSync(x: BrowserContext | Page, what: string): void {
+  const t = traffic(x);
+  eq(t.sockets + t.requests, 0, `${what}: sync connections`);
 }
 
 async function openApp(ctx: BrowserContext, path = "/"): Promise<Page> {
@@ -117,6 +143,13 @@ const editorText = (p: Page) => editor(p).innerText();
 const titleOf = (p: Page) => p.locator("#fp-title").inputValue();
 const sidebarTitles = (p: Page) => p.locator(".fp-sb-list .fp-doc-title").allInnerTexts();
 const status = (p: Page) => p.locator("#fp-status").getAttribute("data-state");
+/** Exact sync status; "local" = sync is turned off on this device. */
+const syncOf = (p: Page) => p.locator("#fp-status").getAttribute("data-sync");
+
+async function openSyncSettings(p: Page): Promise<void> {
+  await p.locator(".fp-sb-head [aria-label=Settings]").click();
+  await p.waitForSelector(".fp-settings");
+}
 
 async function newDoc(p: Page, title?: string, body?: string): Promise<void> {
   const before = await p.locator(".fp-sb-list .fp-doc").count();
@@ -229,6 +262,28 @@ async function phase1(): Promise<void> {
     assert(!/^Welcome to Foxpad/.test(text.trim()), "welcome heading duplicated in body");
     eq(JSON.stringify(await sidebarTitles(p)), JSON.stringify(["Welcome to Foxpad"]), "sidebar");
     await shot(p, "01-welcome-light");
+    // Local-only by default: no connection to the sync relay at all.
+    eq(await syncOf(p), "local", "sync status");
+    eq(await p.locator("#fp-status").innerText(), "Local-only", "status label");
+    eq(await p.locator("#fp-status").getAttribute("title"), "Sync is off — link a device in Settings to turn it on", "status tooltip");
+    await p.waitForTimeout(1000);
+    assertNoSync(ctx, "first launch");
+  });
+
+  await scenario("Settings → Sync: off on this device, 'Link a device…' call to action", async () => {
+    await openSyncSettings(p);
+    const sec = p.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
+    assert((await sec.locator(".fp-sync-status").innerText()).includes("Sync: off on this device"), "sync off text");
+    assert(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(await sec.locator(".fp-vault-fp .fp-fingerprint").innerText()), "fingerprint shown");
+    assert(await sec.locator("button:has-text('Link a device…')").isVisible(), "Link a device CTA");
+    eq(await sec.locator("button:has-text('Show link')").isVisible(), false, "Show link hidden behind the CTA");
+    eq(await sec.locator("button:has-text('Turn sync back on')").count(), 0, "no 'Turn sync back on' on a never-synced device");
+    eq(await sec.locator("button:has-text('Stop syncing')").count(), 0, "no 'Stop syncing' while off");
+    await sec.locator("button:has-text('Link a device…')").click();
+    assert(await sec.locator(".fp-warning", { hasText: "Keep this link private" }).isVisible(), "warning shown");
+    assert(await sec.locator("button:has-text('Show link')").isVisible(), "Show link revealed");
+    await p.keyboard.press("Escape");
+    assertNoSync(ctx, "Settings without Show link");
   });
 
   await scenario("typing + markdown input rules", async () => {
@@ -407,13 +462,16 @@ async function phase1(): Promise<void> {
     await p.reload();
     await p.waitForSelector("#fp-editor .ProseMirror", { timeout: 10_000 });
     eq(JSON.stringify((await sidebarTitles(p)).sort()), snapshot, "docs offline");
-    await until(async () => (await status(p)) === "local", "status local-only offline");
+    await until(async () => (await syncOf(p)) === "local", "status local-only offline");
     await editor(p).click();
     await p.keyboard.press(`${MOD}+End`);
     await p.keyboard.type(" offline edit");
     await shot(p, "04-offline");
     await setOffline(ctx, false);
-    await until(async () => (await status(p)) === "synced", "back to synced", 15_000);
+    // Sync is off on this device: coming back online changes nothing.
+    await p.waitForTimeout(1500);
+    eq(await syncOf(p), "local", "still local-only after reconnecting");
+    assertNoSync(ctx, "offline/online round trip");
   });
 
   await scenario("print stylesheet hides sidebar/toolbar", async () => {
@@ -455,7 +513,12 @@ async function phase1(): Promise<void> {
     await m.click("#fp-sidebar-toggle");
     await m.waitForTimeout(400);
     await shot(m, "11-mobile-drawer");
+    assertNoSync(mctx, "mobile first launch");
     await mctx.close();
+  });
+
+  await scenario("phase 1 never contacted the sync relay", async () => {
+    assertNoSync(ctx, "phase 1");
   });
 
   await ctx.close();
@@ -463,10 +526,13 @@ async function phase1(): Promise<void> {
 
 /* ================================================================== Phase 2 */
 
+/** Settings → Sync → (Link a device… when sync is off) → Show link; returns the device link. Turns sync on. */
 async function pairingUrl(p: Page): Promise<string> {
-  await p.locator(".fp-sb-head [aria-label=Settings]").click();
+  await openSyncSettings(p);
   fingerprintA = await p.locator(".fp-settings .fp-vault-fp .fp-fingerprint").innerText();
   assert(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(fingerprintA), `fingerprint ${fingerprintA}`);
+  const cta = p.locator(".fp-settings button:has-text('Link a device…')");
+  if (await cta.isVisible()) await cta.click();
   await p.click(".fp-settings button:has-text('Show link')");
   assert((await p.locator(".fp-settings .fp-pair-hint").innerText()).includes("Anyone who sees this link"), "link hint");
   const svg = p.locator(".fp-qr-box svg.fp-qr");
@@ -502,9 +568,14 @@ async function phase2(): Promise<void> {
     a = await openApp(A);
     await newDoc(a, "Shared alpha", "SECRET-MARKER-ALPHA first body");
     await newDoc(a, "Shared beta", "SECRET-MARKER-BETA second body");
-    await waitSynced(a);
+    await a.waitForTimeout(1000);
+    eq(await syncOf(a), "local", "A is local-only before Show link");
+    assertNoSync(A, "device A before Show link");
     url = await pairingUrl(a);
     assert(/^http:\/\/localhost:\d+\/#pair=[\w-]{43}$/.test(url), `pairing url ${url}`);
+    // Show link turned sync on: A uploads its vault.
+    await waitSynced(a);
+    assert(traffic(A).sockets > 0, "A opened a sync connection after Show link");
   });
 
   await scenario("fresh device B opens link → confirm prompt (Cancel focused, fingerprint matches A), hash stripped, gets A's docs", async () => {
@@ -519,8 +590,10 @@ async function phase2(): Promise<void> {
     eq(await dlg.locator(".fp-btn-primary").count(), 0, "no primary (pre-selected) action");
     eq(await dlg.locator("button:has-text('Merge')").count(), 0, "no merge choice on an empty device");
     await shot(b, "12a-pair-prompt-empty");
+    assertNoSync(B, "device B before confirming the link");
     await dlg.locator("button:has-text('Link this device')").click();
     await b.waitForSelector("#fp-editor .ProseMirror, #fp-empty:not([hidden])", { timeout: 15_000 });
+    await until(() => traffic(B).sockets > 0, "B connects to the relay after confirming");
     await until(async () => (await docSet(b)) === (await docSet(a)), "B has A's docs", 20_000);
     await waitSynced(a, b);
     await b.locator(".fp-sb-head [aria-label=Settings]").click();
@@ -553,8 +626,11 @@ async function phase2(): Promise<void> {
     // C's untouched Welcome doc was dropped instead of merged: no duplicate.
     eq((await sidebarTitles(a)).filter((t) => t === "Welcome to Foxpad").length, 1, "one Welcome doc on A");
     eq((await sidebarTitles(c)).filter((t) => t === "Welcome to Foxpad").length, 1, "one Welcome doc on C");
-    await c.locator(".fp-sb-head [aria-label=Settings]").click();
-    await c.locator(".fp-settings button:has-text('Switch back to previous vault')").waitFor();
+    // C's previous vault was local-only (never uploaded): nothing to switch back to.
+    await openSyncSettings(c);
+    await c.waitForTimeout(300);
+    eq(await c.locator(".fp-settings button:has-text('Switch back to previous vault')").count(), 0, "no switch-back to a never-synced vault");
+    assert(await c.locator(".fp-settings button:has-text('Stop syncing on this device')").isVisible(), "C syncs after Merge");
     await c.keyboard.press("Escape");
   });
 
@@ -598,6 +674,56 @@ async function phase2(): Promise<void> {
     assert(t.includes("A-OFFLINE-START") && t.includes("B-OFFLINE-END") && t.includes("LIVE-EDIT"), `merged text: ${t}`);
     await openDocByTitle(b, "Offline from A");
     eq((await editorText(b)).trim(), "made by A", "A's offline doc on B");
+  });
+
+  await scenario("Stop syncing on B: no traffic, A's edits don't arrive (also after reload); Turn sync back on catches up", async () => {
+    await waitSynced(a, b);
+    await openSyncSettings(b);
+    await b.click(".fp-settings button:has-text('Stop syncing on this device')");
+    const confirm = b.locator(".fp-dialog:not(.fp-settings)", { hasText: "Stop syncing on this device?" });
+    await confirm.waitFor();
+    assert((await confirm.innerText()).includes("will no longer reach your other devices"), "confirm explains the consequence");
+    await confirm.locator("button:has-text('Stop syncing')").click();
+    await until(async () => (await syncOf(b)) === "local", "B local-only");
+    const sec = b.locator(".fp-settings-section", { hasText: "Sync & linked devices" });
+    await sec.locator("button:has-text('Turn sync back on')").waitFor();
+    assert((await sec.innerText()).includes("Sync: off on this device"), "settings shows sync off");
+    await b.keyboard.press("Escape");
+    const before = { ...traffic(B) };
+
+    await openDocByTitle(a, "Shared alpha v2");
+    await openDocByTitle(b, "Shared alpha v2");
+    await editor(a).click();
+    await a.keyboard.press(`${MOD}+End`);
+    await a.keyboard.type(" AFTER-STOP-A");
+    await editor(b).click();
+    await b.keyboard.press(`${MOD}+End`);
+    await b.keyboard.type(" AFTER-STOP-B");
+    await waitSynced(a);
+    await b.waitForTimeout(1500);
+    assert(!(await editorText(b)).includes("AFTER-STOP-A"), "A's edit reached B while stopped");
+    assert(!(await editorText(a)).includes("AFTER-STOP-B"), "B's edit reached A while stopped");
+    eq(traffic(B).framesSent, before.framesSent, "frames sent by B while stopped");
+    eq(traffic(B).sockets, before.sockets, "sockets opened by B while stopped");
+
+    // The switch is persisted: a reload stays local-only.
+    await b.waitForTimeout(500);
+    await b.reload();
+    await b.waitForSelector("#fp-editor .ProseMirror", { timeout: 15_000 });
+    await b.waitForTimeout(1000);
+    eq(await syncOf(b), "local", "B still local-only after reload");
+    eq(traffic(B).sockets, before.sockets, "no socket after reload");
+    assert((await editorText(b)).includes("AFTER-STOP-B"), "B's local edit kept");
+
+    await openSyncSettings(b);
+    await b.click(".fp-settings button:has-text('Turn sync back on')");
+    await b.locator(".fp-settings button:has-text('Stop syncing on this device')").waitFor();
+    await b.keyboard.press("Escape");
+    await waitSynced(a, b);
+    await openDocByTitle(b, "Shared alpha v2");
+    await until(async () => (await editorText(b)).includes("AFTER-STOP-A"), "B caught up with A", 15_000);
+    await until(async () => (await editorText(a)).includes("AFTER-STOP-B"), "A got B's edit", 15_000);
+    await until(async () => (await editorText(a)) === (await editorText(b)), "same text", 15_000);
   });
 
   await scenario("DO SQLite holds no plaintext", async () => {
@@ -743,6 +869,11 @@ async function phase3(): Promise<void> {
     await p.keyboard.press("Escape");
   });
 
+  await scenario("publishing works with sync off (plain HTTP, no sync connection)", async () => {
+    eq(await syncOf(p), "local", "sync off");
+    assertNoSync(ctx, "phase 3");
+  });
+
   await ctx.close();
 }
 
@@ -781,8 +912,23 @@ async function phase4(): Promise<void> {
     await until(async () => (await editorText(t2)).trim() === "typed in tab one and tab two plus one", "tab one → tab two");
     await newDoc(t2, "Made in tab two", "body from tab two");
     await until(async () => (await sidebarTitles(t1)).includes("Made in tab two"), "new doc from tab two in tab one");
-    await until(async () => (await status(t2)) === "synced", "follower shows the leader's sync status", 20_000);
+    eq(await syncOf(t1), "local", "leader local-only");
+    eq(await syncOf(t2), "local", "follower local-only");
+    assertNoSync(ctx, "two tabs before Show link");
     await shot(t2, "17-two-tabs");
+  });
+
+  await scenario("Show link in the follower tab turns sync on in the leader (no reload)", async () => {
+    await pairingUrl(t2);
+    await until(async () => (await status(t1)) === "synced", "leader synced", 20_000);
+    await until(async () => (await status(t2)) === "synced", "follower shows the leader's sync status", 20_000);
+    assert(traffic(t1).sockets > 0, "leader tab opened the sync connection");
+    eq(traffic(t2).sockets, 0, "follower tab opened no sync connection");
+    eq(await role(t1), "leader", "t1 still leads");
+    // The follower's Settings reflect it too.
+    await openSyncSettings(t2);
+    await t2.locator(".fp-settings button:has-text('Stop syncing on this device')").waitFor();
+    await t2.keyboard.press("Escape");
   });
 
   await scenario("reload both tabs → tab two's edits persisted", async () => {

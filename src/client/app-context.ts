@@ -25,7 +25,13 @@ export interface AppContext {
   readonly keys: VaultKeys;
   /** Raw 32-byte vault key (for the pairing QR/link). */
   readonly vaultKey: Uint8Array;
+  /** Sync status. "local" means sync is turned off on this device (the leader runs no SyncClient). */
   readonly sync: SyncStatusSource | null;
+  /**
+   * Turn sync on/off for this device (persisted in meta.syncEnabled). The leader tab starts/stops its SyncClient;
+   * a follower forwards the request to the leader.
+   */
+  setSyncEnabled?(on: boolean): Promise<void>;
   /** Switch this device's vault key (runs in the leader tab; every tab reloads). */
   changeVault?(op: VaultChange): Promise<void>;
   /** Currently open document id, or null. */

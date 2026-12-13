@@ -7,7 +7,7 @@ import type { AppContext, FontChoice, Theme } from "../app-context";
 import { buildPairingUrl, deriveVaultKeys, parsePairingHash } from "../crypto/e2ee";
 import { fromBase64Url, toBase64Url } from "../../shared/base64";
 import type { PublishKind } from "../../shared/protocol";
-import type { FoxpadDB, MetaRecord } from "../storage/idb";
+import { hasSyncedBefore, type FoxpadDB, type MetaRecord } from "../storage/idb";
 import type { DocMeta, Vault } from "../storage/vault";
 import type { VaultChange } from "../tabs";
 import { isUntouchedWelcome } from "../welcome";
@@ -63,7 +63,8 @@ function keptPrefs(meta: MetaRecord): Partial<MetaRecord> {
 /** Wipes local docs/outbox/sync state and points this device at `vaultKey` (keeps appearance prefs). */
 async function resetToVault(db: FoxpadDB, meta: MetaRecord, vaultKey: string, previousVaultKey?: string): Promise<void> {
   await db.clearAll();
-  await db.setMeta({ ...keptPrefs(meta), vaultKey, previousVaultKey, lastSeenSeq: 0, syncedOnce: false });
+  // The new vault's documents come from the relay, so sync is on.
+  await db.setMeta({ ...keptPrefs(meta), vaultKey, previousVaultKey, lastSeenSeq: 0, syncedOnce: false, syncEnabled: true });
 }
 
 /**
@@ -88,8 +89,11 @@ export async function askPairing(
   if (toBase64Url(app.vaultKey) === newKeyB64) return "same"; // already linked to this vault
 
   const fp = vaultFingerprint((await deriveVaultKeys(newKey)).vaultId);
-  const local = await localDocs(app.vault, (await app.db.getMeta()).welcomeDocId);
+  const meta = await app.db.getMeta();
+  const local = await localDocs(app.vault, meta.welcomeDocId);
   const hasDocs = local === "docs";
+  // The current vault can only be switched back to (re-downloaded) if it ever reached the relay.
+  const canSwitchBack = local !== "empty" && hasSyncedBefore(meta);
 
   const message: (string | Node)[] = [
     h(
@@ -109,7 +113,9 @@ export async function askPairing(
         h("li", {}, h("strong", { text: "Merge" }), " — keep the documents on this device and add them to the linked vault."),
         h("li", {}, h("strong", { text: "Replace" }), " — delete every document stored on this device and use only the linked vault."),
       ),
-      h("p", { class: "fp-muted", text: "You can switch back to this device's current vault later in Settings → Sync." }),
+      canSwitchBack
+        ? h("p", { class: "fp-muted", text: "You can switch back to this device's current vault later in Settings → Sync." })
+        : h("p", { class: "fp-warning", text: "This device's documents have never been synced: Replace deletes them for good. Export a backup first (Settings → Backup) if unsure." }),
     );
   }
 
@@ -131,7 +137,7 @@ export async function askPairing(
   });
   if (!choice || choice === "cancel") return "cancelled";
   // A device without documents has nothing worth switching back to.
-  return { kind: "pair", vaultKey: newKeyB64, mode: choice, keepPrevious: local !== "empty" };
+  return { kind: "pair", vaultKey: newKeyB64, mode: choice, keepPrevious: canSwitchBack };
 }
 
 /**
@@ -159,6 +165,7 @@ export async function applyVaultChange(ctx: { db: FoxpadDB; vault: Vault }, op: 
       previousVaultKey,
       lastSeenSeq: 0,
       syncedOnce: false,
+      syncEnabled: true,
       taintedDocs: undefined,
       welcomeDocId: undefined,
     });
@@ -185,7 +192,7 @@ async function localDocs(vault: Vault, welcomeDocId: string | undefined): Promis
 let settingsOpen: DialogHandle | null = null;
 
 const STATUS_LABEL: Record<SyncStatus, string> = {
-  local: "Local only (not connected)",
+  local: "Sync: off on this device — documents stay on this device only.",
   connecting: "Connecting…",
   syncing: "Syncing…",
   synced: "Synced",
@@ -325,12 +332,10 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
   const statusText = h("span", { class: "fp-sync-status-text" });
   const dot = h("span", { class: "fp-sync-dot", "aria-hidden": "true" });
   const statusRow = h("p", { class: "fp-sync-status", role: "status" }, dot, statusText);
-  const setStatus = (s: SyncStatus | null) => {
-    statusText.textContent = s ? STATUS_LABEL[s] ?? s : "Sync is not configured — documents are stored on this device only.";
-    dot.dataset.status = s ?? "local";
-  };
-  setStatus(app.sync?.status ?? null);
-  if (app.sync) d.onClose(app.sync.onStatus(setStatus));
+  /** Sync on/off controls ("Stop syncing" / "Turn sync back on"), re-rendered when the status flips. */
+  const controls = h("div", { class: "fp-sync-controls" });
+  let syncedBefore = false;
+  let shown: "on" | "off" | null = null;
 
   const warning = h(
     "p",
@@ -339,10 +344,97 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     "Anyone with it gets full access to all your documents. Open it (or scan the QR code) on your other device to sync both devices end-to-end encrypted.",
   );
   const reveal = h("div", { class: "fp-pair-reveal" });
-  const showBtn = btn("Show link", "", () => showLink());
+  const showBtn = btn("Show link", "", () => void showLink());
   reveal.append(showBtn);
+  const linkBlock = h("div", { class: "fp-link-device" }, h("h4", { text: "Link another device" }), warning, reveal);
+  // While sync is off, the link flow sits behind a call to action.
+  const linkCta = btn("Link a device…", "primary", () => {
+    linkCta.hidden = true;
+    linkBlock.hidden = false;
+    showBtn.focus();
+  });
+  linkCta.classList.add("fp-link-cta");
 
-  const showLink = () => {
+  const renderControls = () => {
+    const state = app.sync?.status === "local" ? "off" : "on";
+    if (state === shown) return;
+    shown = state;
+    if (state === "on") {
+      const stop = btn("Stop syncing on this device", "", () => void stopSync());
+      controls.replaceChildren(h("div", { class: "fp-row" }, stop));
+      linkCta.hidden = true;
+      linkBlock.hidden = false;
+    } else {
+      const children: Node[] = [];
+      if (syncedBefore && app.setSyncEnabled) {
+        const resume = btn("Turn sync back on", "primary", () => {
+          void app.setSyncEnabled?.(true).catch((err) => {
+            console.error(err);
+            app.toast("Couldn't turn on sync on this device.");
+          });
+        });
+        linkCta.classList.remove("fp-btn-primary");
+        children.push(h("div", { class: "fp-row" }, linkCta, resume));
+      } else {
+        children.push(h("div", { class: "fp-row" }, linkCta));
+      }
+      children.push(
+        h("p", {
+          class: "fp-muted",
+          text: syncedBefore
+            ? "Changes made here stay on this device until you turn sync back on."
+            : "Nothing is sent to the sync server until you link a device.",
+        }),
+      );
+      controls.replaceChildren(...children);
+      // Keep an already revealed link visible (Show link turns sync on).
+      if (!reveal.querySelector(".fp-qr-box")) {
+        linkCta.hidden = false;
+        linkBlock.hidden = true;
+      }
+    }
+  };
+
+  const setStatus = (s: SyncStatus | null) => {
+    statusText.textContent = s ? STATUS_LABEL[s] ?? s : "Sync is not configured — documents are stored on this device only.";
+    dot.dataset.status = s ?? "local";
+    renderControls();
+  };
+  setStatus(app.sync?.status ?? null);
+  if (app.sync) d.onClose(app.sync.onStatus(setStatus));
+
+  const stopSync = async () => {
+    const ok = await confirmDialog({
+      title: "Stop syncing on this device?",
+      message:
+        "This device will stop talking to the sync server. Changes made here will no longer reach your other devices, " +
+        "and their changes won't arrive here, until you turn sync back on. Nothing is deleted: when you turn it back on, " +
+        "this device catches up where it left off.",
+      confirmLabel: "Stop syncing",
+    });
+    if (!ok || d.closed) return;
+    syncedBefore = true;
+    reveal.replaceChildren(showBtn);
+    try {
+      await app.setSyncEnabled?.(false);
+    } catch (err) {
+      console.error(err);
+      app.toast("Couldn't turn off sync on this device.");
+    }
+  };
+
+  const showLink = async () => {
+    // The other device pulls this vault from the relay, so this device has to upload it: sync turns on.
+    if (app.sync?.status === "local") {
+      try {
+        await app.setSyncEnabled?.(true);
+      } catch (err) {
+        console.error(err);
+        app.toast("Couldn't turn on sync on this device.");
+        return;
+      }
+    }
+    if (d.closed) return;
     const url = buildPairingUrl(location.origin, app.vaultKey);
     const input = h("input", {
       class: "fp-input fp-pair-url",
@@ -382,6 +474,11 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
   void app.db
     .getMeta()
     .then(async (m) => {
+      if (hasSyncedBefore(m) && !syncedBefore && !d.closed) {
+        syncedBefore = true;
+        shown = null;
+        renderControls();
+      }
       const prev = m.previousVaultKey;
       if (!prev || prev === m.vaultKey || d.closed) return;
       const prevFp = vaultFingerprint((await deriveVaultKeys(fromBase64Url(prev))).vaultId);
@@ -395,7 +492,7 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     })
     .catch(() => undefined);
 
-  return section("Sync & linked devices", statusRow, fingerprintRow, h("h4", { text: "Link another device" }), warning, reveal, previous);
+  return section("Sync & linked devices", statusRow, fingerprintRow, controls, linkBlock, previous);
 }
 
 /** Points this device back at the vault it used before pairing (local copy re-downloaded from the relay). */

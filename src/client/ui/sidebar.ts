@@ -325,7 +325,7 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
 /* ---------------- sync status ---------------- */
 
 const STATUS: Record<SyncStatus, { state: "local" | "syncing" | "synced"; label: string; detail: string }> = {
-  local: { state: "local", label: "Local-only", detail: "Sync is off. Documents are stored on this device only." },
+  local: { state: "local", label: "Local-only", detail: "Sync is off — link a device in Settings to turn it on" },
   offline: { state: "local", label: "Local-only", detail: "Offline. Changes are saved on this device and will sync when you reconnect." },
   error: { state: "local", label: "Local-only", detail: "Sync problem. Changes are saved on this device; retrying in the background." },
   connecting: { state: "syncing", label: "Syncing", detail: "Connecting to the sync server…" },
@@ -343,6 +343,7 @@ export function createSyncStatus(el: HTMLElement, sync: SyncStatusSource | null)
   const set = (s: SyncStatus) => {
     const info = STATUS[s] ?? STATUS.local;
     el.dataset.state = info.state;
+    el.dataset.sync = s; // exact status ("local" = sync turned off on this device)
     label.textContent = info.label;
     el.title = info.detail;
     el.setAttribute("aria-label", `${info.label}. ${info.detail}`);
