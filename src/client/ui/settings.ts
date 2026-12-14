@@ -671,6 +671,15 @@ function aboutSection(): HTMLElement {
       { class: "fp-muted" },
       "Offline-first Markdown editor. Sync and private links are end-to-end encrypted — the server never sees your content or keys. Only public pages are rendered on the server.",
     ),
+    h("p", { class: "fp-muted" }, "Released under the MIT license. ",
+      h("a", {
+        href: "https://github.com/hizkifw/foxpad",
+        target: "_blank",
+        rel: "noopener noreferrer",
+        text: "Source on GitHub",
+      }),
+      ".",
+    ),
   );
 }
 
