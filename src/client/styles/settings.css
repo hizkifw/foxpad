@@ -104,19 +104,7 @@
   background: #d1242f;
 }
 
-/* Pairing QR */
-.fp-qr-box {
-  display: flex;
-  justify-content: center;
-  margin: 0.5rem 0;
-}
-.fp-qr {
-  width: min(14rem, 70vw);
-  height: auto;
-  background: #fff;
-  border-radius: 6px;
-  border: 1px solid var(--fp-border);
-}
+/* Pairing */
 .fp-pair-url {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.85em;
@@ -126,6 +114,16 @@
 }
 .fp-pair-options li {
   margin: 0.4rem 0;
+}
+.fp-prev-vault {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--fp-border);
 }
 
 /* Publishing */
@@ -220,13 +218,4 @@
 }
 .fp-pair-fp {
   line-height: 1.7;
-}
-
-/* Link another device: section copy (dialogs: link-device.css, qr-scan.css) */
-.fp-settings-section h5 {
-  margin: 0.8rem 0 0.3rem;
-  font-size: 0.85rem;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--fp-muted);
 }

@@ -821,9 +821,9 @@ async function boot(
   registerCommand({ id: "delete", title: "Move to trash", keywords: "delete remove current", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
   registerCommand({ id: "empty-trash", title: "Empty trash…", keywords: "delete forever permanently purge", when: () => trashedDocs().length > 0, run: () => void shell.emptyTrash() });
   registerCommand({ id: "settings", title: "Settings", keywords: "preferences sync device link font theme", run: () => shell.openSettings() });
-  /** "Link this device…": pairing started from inside the app (an installed iPhone app can't open device links). */
-  const openLinkChooser = () => void loadSettings().then((m) => m.openLinkChooser(shell), onLoadError);
-  registerCommand({ id: "link-device", title: "Link this device…", keywords: "pair sync scan qr code paste device link phone", run: openLinkChooser });
+  /** Unified "Link a device…" dialog (defaults to Scan or paste from the palette and first-run hint). */
+  const openJoinLink = () => void loadSettings().then((m) => m.openLinkDialog(shell, { tab: "join" }), onLoadError);
+  registerCommand({ id: "link-device", title: "Link a device…", keywords: "pair sync scan qr code paste show this device link phone", run: openJoinLink });
 
   /* ---------- catalog changes (local + remote) ---------- */
   vault.onCatalogChange(() => {
@@ -895,7 +895,7 @@ async function boot(
   // Catalog changes that arrived from sync while booting are handled now.
   booted = true;
   if (!current && vault.listDocs().length) openFallback();
-  installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openLinkChooser });
+  installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openJoinLink });
 }
 
 start().catch((err) => {

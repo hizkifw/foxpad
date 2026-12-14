@@ -183,13 +183,15 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
   effort: on failure the doc is still purged and a toast says the public link may still be live), then purge.
   Palette: “Empty trash…”.
 
-## Linking from inside the app (installed iPhone PWAs can't open links)
+## Unified device linking (desktop + installed iPhone PWAs)
 
 - `settings.ts`: `linkDevice(app, hash, onLinking?)` is the single confirmation flow (askPairing → `changeVault` in the
   leader → every tab reloads), used by the boot-time `#pair=` link, Paste link and Scan QR code. Own key ⇒
-  "This device is already linked to that vault". `openLinkChooser(app)` (palette "Link this device…", first-run hint).
+  "Already linked to this vault.". `openLinkDialog(app, { tab })` opens the unified Link a device dialog (from
+  Settings → Sync & devices → "Link a device…", palette "Link a device…", and the first-run hint).
 - `ui/pairing-input.ts`: `parsePairingInput(text)` — full device link from any origin, `#pair=…`, or the raw key.
-- Lazy chunks, loaded on first use only: `ui/link-device.ts` (chooser, Paste link), `ui/qr-scan.ts` (camera; native
-  `BarcodeDetector` or `qr/decode.js`, itself a separate chunk). All are precached by the SW. No worker/wasm/blob:.
+- Lazy chunks, loaded on first use only: `ui/link-device.ts` (unified 2-tab dialog: "Show QR & link" + "Scan or paste"),
+  `ui/qr-scan.ts` (inline camera scanner; native `BarcodeDetector` or `qr/decode.js`, itself a separate chunk). All are
+  precached by the SW. No worker/wasm/blob:.
 - `ui/link-hint.ts`: `#fp-link-hint` shown only while sync is off, never synced, and the vault is empty or holds only
   the untouched Welcome doc.

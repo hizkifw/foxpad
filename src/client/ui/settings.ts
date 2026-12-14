@@ -1,10 +1,9 @@
 /**
  * Settings panel, device pairing (boot-time `#pair=` handling) and the publish dialog.
  */
-import { encode as encodeQr } from "uqr";
 import "../styles/settings.css";
 import type { AppContext, FontChoice, Theme } from "../app-context";
-import { buildPairingUrl, deriveVaultKeys, parsePairingHash } from "../crypto/e2ee";
+import { deriveVaultKeys, parsePairingHash } from "../crypto/e2ee";
 import { fromBase64Url, toBase64Url } from "../../shared/base64";
 import type { PublishKind } from "../../shared/protocol";
 import { hasSyncedBefore, type FoxpadDB, type MetaRecord } from "../storage/idb";
@@ -80,7 +79,7 @@ export async function askPairing(
   if (!newKey) {
     await choiceDialog({
       title: "Invalid link",
-      message: "This link is incomplete or invalid. Copy it again from Settings → Sync on your other device.",
+      message: "This link is incomplete or invalid. Copy it again from Settings → Sync & devices on your other device.",
       choices: [{ value: "ok", label: "OK", variant: "primary" }],
     });
     return "invalid";
@@ -102,7 +101,7 @@ export async function askPairing(
       h("strong", { text: "Only continue if you created this link. " }),
       "Anyone with it can read everything in the vault.",
     ),
-    h("p", { class: "fp-pair-fp" }, "Vault fingerprint: ", fingerprintEl(fp), h("br"), h("span", { class: "fp-muted", text: "Confirm this matches Settings → Sync on your other device." })),
+    h("p", { class: "fp-pair-fp" }, "Vault fingerprint: ", fingerprintEl(fp), h("br"), h("span", { class: "fp-muted", text: "Confirm this matches Settings → Sync & devices on your other device." })),
   ];
   if (hasDocs) {
     message.push(
@@ -114,7 +113,7 @@ export async function askPairing(
         h("li", {}, h("strong", { text: "Replace" }), " — delete local documents and use only the linked vault."),
       ),
       canSwitchBack
-        ? h("p", { class: "fp-muted", text: "You can switch back to your current vault later in Settings → Sync." })
+        ? h("p", { class: "fp-muted", text: "You can switch back to your current vault later in Settings → Sync & devices." })
         : h("p", { class: "fp-warning", text: "Local documents haven't been synced — Replace deletes them permanently. Export a backup in Settings first if unsure." }),
     );
   }
@@ -141,7 +140,7 @@ export async function askPairing(
 }
 
 /** What the pairing flow needs from the app shell. */
-export type LinkApp = Pick<AppContext, "vault" | "vaultKey" | "db" | "changeVault" | "toast">;
+export type LinkApp = Pick<AppContext, "vault" | "vaultKey" | "keys" | "db" | "sync" | "setSyncEnabled" | "changeVault" | "toast">;
 
 /**
  * The one device-link flow, shared by an opened `#pair=` link (boot), Paste link and Scan QR code: always-confirm
@@ -165,19 +164,18 @@ export async function linkDevice(
 
 export const ALREADY_LINKED = "Already linked to this vault.";
 
-/* ---------------- Link this device (new device / installed app side) ---------------- */
+/* ---------------- Unified "Link a device" dialog ---------------- */
 
-/** Chooser, Paste link and the scanner launcher live in their own chunk (./link-device), loaded on first use. */
-function linkUi(app: LinkApp, run: (m: typeof import("./link-device")) => unknown): void {
-  import("./link-device").then(run, (err) => {
-    console.warn("[foxpad] couldn't load device linking", err);
-    app.toast(navigator.onLine === false ? "Connect to the internet to link a device." : "Couldn't load device linking.");
-  });
+/** The unified Link a device dialog (Show QR & link / Scan or paste) lives in its own chunk, loaded on first use. */
+export function openLinkDialog(app: LinkApp, opts?: { tab?: "share" | "join" }): void {
+  import("./link-device").then(
+    (m) => m.openLinkDialog(app, opts),
+    (err) => {
+      console.warn("[foxpad] couldn't load device linking", err);
+      app.toast(navigator.onLine === false ? "Connect to the internet to link a device." : "Couldn't load device linking.");
+    },
+  );
 }
-/** "Link this device": chooser between Scan QR code and Paste link (palette, first-run hint). */
-export const openLinkChooser = (app: LinkApp) => linkUi(app, (m) => m.openLinkChooser(app));
-const openPasteLink = (app: LinkApp) => linkUi(app, (m) => m.openPasteLink(app));
-const startScan = (app: LinkApp) => linkUi(app, (m) => m.startScan(app));
 
 /**
  * Performs a vault-key change on storage. Leader tab only, with sync already stopped; closes `vault`. The caller
@@ -328,9 +326,9 @@ function appearanceSection(app: AppContext): HTMLElement {
   return section("Appearance", theme.el, font.el);
 }
 
-/* ---------------- Sync / Link device ---------------- */
+/* ---------------- Sync & devices ---------------- */
 
-async function copyText(text: string, fallbackInput?: HTMLInputElement): Promise<boolean> {
+export async function copyText(text: string, fallbackInput?: HTMLInputElement): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -346,78 +344,25 @@ async function copyText(text: string, fallbackInput?: HTMLInputElement): Promise
   }
 }
 
-/** QR code as an SVG element (built via DOM APIs, no innerHTML). */
-export function qrSvg(text: string, label = "QR code"): SVGSVGElement {
-  const qr = encodeQr(text, { ecc: "M", border: 2 });
-  const NS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("viewBox", `0 0 ${qr.size} ${qr.size}`);
-  svg.setAttribute("shape-rendering", "crispEdges");
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", label);
-  svg.setAttribute("class", "fp-qr");
-  const bg = document.createElementNS(NS, "rect");
-  bg.setAttribute("width", String(qr.size));
-  bg.setAttribute("height", String(qr.size));
-  bg.setAttribute("fill", "#fff");
-  let d = "";
-  qr.data.forEach((row, y) => row.forEach((dark, x) => dark && (d += `M${x} ${y}h1v1h-1z`)));
-  const path = document.createElementNS(NS, "path");
-  path.setAttribute("d", d);
-  path.setAttribute("fill", "#000");
-  svg.append(bg, path);
-  return svg;
-}
-
 function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
   const statusText = h("span", { class: "fp-sync-status-text" });
   const dot = h("span", { class: "fp-sync-dot", "aria-hidden": "true" });
   const statusRow = h("p", { class: "fp-sync-status", role: "status" }, dot, statusText);
-  /** Sync on/off controls ("Stop syncing" / "Turn sync back on"), re-rendered when the status flips. */
+  /** Action row + helper text, re-rendered when sync flips between on and off. */
   const controls = h("div", { class: "fp-sync-controls" });
   let syncedBefore = false;
   let shown: "on" | "off" | null = null;
 
-  const warning = h(
-    "p",
-    { class: "fp-warning" },
-    h("strong", { text: "Keep this link private. " }),
-    "Anyone with it can read all your documents.",
-  );
-  const reveal = h("div", { class: "fp-pair-reveal" });
-  const showBtn = btn("Show link", "", () => void showLink());
-  reveal.append(showBtn);
-  const scanBtn = btn("Scan QR code", "", () => startScan(app));
-  const pasteBtn = btn("Paste link", "", () => openPasteLink(app));
-  const linkBlock = h(
-    "div",
-    { class: "fp-link-device" },
-    h("h4", { text: "Link another device" }),
-    h("div", { class: "fp-linkdev-give" }, h("h5", { text: "Share from this device" }), warning, reveal),
-    h(
-      "div",
-      { class: "fp-linkdev-take" },
-      h("h5", { text: "Join from this device" }),
-      h("div", { class: "fp-row" }, scanBtn, pasteBtn),
-    ),
-  );
-  // While sync is off, the link flow sits behind a call to action.
-  const linkCta = btn("Link a device…", "primary", () => {
-    linkCta.hidden = true;
-    linkBlock.hidden = false;
-    showBtn.focus();
-  });
-  linkCta.classList.add("fp-link-cta");
+  const openLink = () => openLinkDialog(app, { tab: "share" });
 
   const renderControls = () => {
     const state = app.sync?.status === "local" ? "off" : "on";
     if (state === shown) return;
     shown = state;
     if (state === "on") {
+      const linkBtn = btn("Link a device…", "primary", openLink);
       const stop = btn("Stop syncing", "", () => void stopSync());
-      controls.replaceChildren(h("div", { class: "fp-row" }, stop));
-      linkCta.hidden = true;
-      linkBlock.hidden = false;
+      controls.replaceChildren(h("div", { class: "fp-row" }, linkBtn, stop));
     } else {
       const children: Node[] = [];
       if (syncedBefore && app.setSyncEnabled) {
@@ -427,10 +372,11 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
             app.toast("Couldn't turn sync on.");
           });
         });
-        linkCta.classList.remove("fp-btn-primary");
-        children.push(h("div", { class: "fp-row" }, linkCta, resume));
+        const linkBtn = btn("Link a device…", "", openLink);
+        children.push(h("div", { class: "fp-row" }, resume, linkBtn));
       } else {
-        children.push(h("div", { class: "fp-row" }, linkCta));
+        const linkBtn = btn("Link a device…", "primary", openLink);
+        children.push(h("div", { class: "fp-row" }, linkBtn));
       }
       children.push(
         h("p", {
@@ -441,11 +387,6 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
         }),
       );
       controls.replaceChildren(...children);
-      // Keep an already revealed link visible (Show link turns sync on).
-      if (!reveal.querySelector(".fp-qr-box")) {
-        linkCta.hidden = false;
-        linkBlock.hidden = true;
-      }
     }
   };
 
@@ -467,52 +408,12 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
     });
     if (!ok || d.closed) return;
     syncedBefore = true;
-    reveal.replaceChildren(showBtn);
     try {
       await app.setSyncEnabled?.(false);
     } catch (err) {
       console.error(err);
       app.toast("Couldn't turn sync off.");
     }
-  };
-
-  const showLink = async () => {
-    // The other device pulls this vault from the relay, so this device has to upload it: sync turns on.
-    if (app.sync?.status === "local") {
-      try {
-        await app.setSyncEnabled?.(true);
-      } catch (err) {
-        console.error(err);
-        app.toast("Couldn't turn sync on.");
-        return;
-      }
-    }
-    if (d.closed) return;
-    const url = buildPairingUrl(location.origin, app.vaultKey);
-    const input = h("input", {
-      class: "fp-input fp-pair-url",
-      type: "text",
-      readonly: true,
-      value: url,
-      "aria-label": "Device link",
-      spellcheck: "false",
-      autocomplete: "off",
-    });
-    const msg = h("span", { class: "fp-inline-msg", role: "status" });
-    const copy = btn("Copy link", "primary", async () => {
-      msg.textContent = (await copyText(url, input)) ? "Copied." : "Copy failed — select and copy manually.";
-    });
-    const hide = btn("Hide", "", () => {
-      reveal.replaceChildren(showBtn);
-      showBtn.focus();
-    });
-    reveal.replaceChildren(
-      h("div", { class: "fp-qr-box" }, qrSvg(url, "QR code of the device link")),
-      h("div", { class: "fp-row" }, input, copy, hide),
-      h("p", { class: "fp-muted fp-ios-note", text: "On an iPhone Home Screen app, scan this code from inside Foxpad." }),
-      msg,
-    );
-    copy.focus();
   };
 
   const fingerprintRow = h(
@@ -537,15 +438,14 @@ function syncSection(app: AppContext, d: DialogHandle): HTMLElement {
       const prevFp = vaultFingerprint((await deriveVaultKeys(fromBase64Url(prev))).vaultId);
       const sw = btn("Switch back…", "", () => void switchBack(app, prev, prevFp));
       previous.append(
-        h("h4", { text: "Previous vault" }),
-        h("p", { class: "fp-muted" }, "Previously used vault ", fingerprintEl(prevFp), "."),
-        h("div", { class: "fp-row" }, sw),
+        h("span", { class: "fp-muted" }, "Previous vault: ", fingerprintEl(prevFp)),
+        sw,
       );
       previous.hidden = false;
     })
     .catch(() => undefined);
 
-  return section("Sync & devices", statusRow, fingerprintRow, controls, linkBlock, previous);
+  return section("Sync & devices", statusRow, fingerprintRow, controls, previous);
 }
 
 /** Points this device back at the vault it used before pairing (local copy re-downloaded from the relay). */

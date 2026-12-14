@@ -330,18 +330,25 @@ async function phase1(): Promise<void> {
     assertNoSync(ctx, "first launch");
   });
 
-  await scenario("Settings → Sync: off on this device, 'Link a device…' call to action", async () => {
+  await scenario("Settings → Sync: off on this device, tidy single 'Link a device…' CTA opens unified dialog", async () => {
     await openSyncSettings(p);
     const sec = p.locator(".fp-settings-section", { hasText: "Sync & devices" });
     assert((await sec.locator(".fp-sync-status").innerText()).includes("Off — documents stay on this device"), "sync off text");
     assert(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(await sec.locator(".fp-vault-fp .fp-fingerprint").innerText()), "fingerprint shown");
     assert(await sec.locator("button:has-text('Link a device…')").isVisible(), "Link a device CTA");
-    eq(await sec.locator("button:has-text('Show link')").isVisible(), false, "Show link hidden behind the CTA");
+    eq(await sec.locator("button:has-text('Show link')").count(), 0, "no inline Show link clutter in Settings");
+    eq(await sec.locator("button:has-text('Scan QR code')").count(), 0, "no inline Scan QR clutter in Settings");
+    eq(await sec.locator("button:has-text('Paste link')").count(), 0, "no inline Paste link clutter in Settings");
     eq(await sec.locator("button:has-text('Turn sync on')").count(), 0, "no 'Turn sync on' on a never-synced device");
     eq(await sec.locator("button:has-text('Stop syncing')").count(), 0, "no 'Stop syncing' while off");
     await sec.locator("button:has-text('Link a device…')").click();
-    assert(await sec.locator(".fp-warning", { hasText: "Keep this link private" }).isVisible(), "warning shown");
-    assert(await sec.locator("button:has-text('Show link')").isVisible(), "Show link revealed");
+    const dlg = p.locator(".fp-linkdev-dialog");
+    await dlg.waitFor();
+    assert(await dlg.locator("[role=tab]", { hasText: "Show QR & link" }).isVisible(), "Share tab visible");
+    assert(await dlg.locator("[role=tab]", { hasText: "Scan or paste" }).isVisible(), "Join tab visible");
+    assert(await dlg.locator(".fp-warning", { hasText: "Keep this link private" }).isVisible(), "warning shown");
+    assert(await dlg.locator("button:has-text('Show link')").isVisible(), "Show link revealed in unified dialog");
+    await p.keyboard.press("Escape");
     await p.keyboard.press("Escape");
     assertNoSync(ctx, "Settings without Show link");
   });
@@ -642,21 +649,22 @@ async function phase1(): Promise<void> {
 
 /* ================================================================== Phase 2 */
 
-/** Settings → Sync → (Link a device… when sync is off) → Show link; returns the device link. Turns sync on. */
+/** Settings → Sync → Link a device… → Show link; returns the device link. Turns sync on. */
 async function pairingUrl(p: Page): Promise<string> {
   await openSyncSettings(p);
   fingerprintA = await p.locator(".fp-settings .fp-vault-fp .fp-fingerprint").innerText();
   assert(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/.test(fingerprintA), `fingerprint ${fingerprintA}`);
-  const cta = p.locator(".fp-settings button:has-text('Link a device…')");
-  if (await cta.isVisible()) await cta.click();
-  await p.click(".fp-settings button:has-text('Show link')");
-  assert((await p.locator(".fp-settings .fp-warning").innerText()).includes("Keep this link private"), "link warning");
-  const svg = p.locator(".fp-qr-box svg.fp-qr");
+  await p.click(".fp-settings button:has-text('Link a device…')");
+  const dlg = p.locator(".fp-linkdev-dialog");
+  await dlg.waitFor();
+  await dlg.locator("button:has-text('Show link')").click();
+  assert((await dlg.locator(".fp-warning").innerText()).includes("Keep this link private"), "link warning");
+  const svg = dlg.locator(".fp-qr-box svg.fp-qr");
   await svg.waitFor();
   const box = await svg.boundingBox();
   assert(box && box.width > 100 && box.height > 100, `QR too small: ${JSON.stringify(box)}`);
   assert(((await svg.locator("path").getAttribute("d")) ?? "").length > 500, "QR path");
-  const url = await p.locator(".fp-pair-url").inputValue();
+  const url = await dlg.locator(".fp-pair-url[readonly]").inputValue();
   await p.keyboard.press("Escape");
   await p.keyboard.press("Escape");
   return url;
@@ -1177,7 +1185,7 @@ async function phaseLink(): Promise<void> {
   let url = "";
   let camBrowser: Browser | null = null;
 
-  await scenario("device A: docs + device link; the first-run hint is gone once sync is on", async () => {
+  await scenario("device A: docs + device link; Settings stays tidy and unified Link dialog shows iPhone note", async () => {
     a = await openApp(A);
     await until(() => linkHint(a).isVisible(), "first-run 'Link it' hint on a fresh device");
     await newDoc(a, "Linked alpha", "LINK-MARKER-ALPHA");
@@ -1185,34 +1193,42 @@ async function phaseLink(): Promise<void> {
     await until(async () => !(await linkHint(a).isVisible()), "hint hidden once the device has its own docs");
     url = await pairingUrl(a);
     await waitSynced(a);
-    // Show link area explains the iPhone limitation.
+    // Settings Sync & devices has only Link a device… and Stop syncing; Show link lives in the unified dialog.
     await openSyncSettings(a);
     const sec = a.locator(".fp-settings-section", { hasText: "Sync & devices" });
-    assert(await sec.locator("h5", { hasText: "Join from this device" }).isVisible(), "join heading");
-    await sec.locator("button:has-text('Show link')").click();
-    assert((await sec.locator(".fp-ios-note").innerText()).includes("iPhone Home Screen app"), "iPhone note");
+    assert(await sec.locator("button:has-text('Link a device…')").isVisible(), "Link a device button");
+    assert(await sec.locator("button:has-text('Stop syncing')").isVisible(), "Stop syncing button");
+    eq(await sec.locator("button:has-text('Show link')").count(), 0, "no inline Show link in Settings");
+    await sec.locator("button:has-text('Link a device…')").click();
+    const dlg = a.locator(".fp-linkdev-dialog");
+    await dlg.waitFor();
+    await dlg.locator("button:has-text('Show link')").click();
+    assert((await dlg.locator(".fp-ios-note").innerText()).includes("iPhone Home Screen app"), "iPhone note");
+    await shot(a, "49-link-dialog-share");
+    await a.keyboard.press("Escape");
     await a.keyboard.press("Escape");
   });
 
   await scenario("Paste link with the current vault's own link: 'already linked', nothing changes", async () => {
     await runPalette(a, "link this device");
-    await a.locator(".fp-linkdev-dialog button:has-text('Paste link')").click();
-    await a.locator(".fp-paste-input").fill(url);
-    await a.locator(".fp-paste-dialog button:has-text('Continue')").click();
-    await until(async () => (await a.locator(".fp-paste-dialog [role=alert]").innerText()).includes("Already linked to this vault"), "already-linked message");
+    const dlg = a.locator(".fp-linkdev-dialog");
+    await dlg.waitFor();
+    await dlg.locator(".fp-paste-input").fill(url);
+    await dlg.locator("button:has-text('Continue')").click();
+    await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("Already linked to this vault"), "already-linked message");
     await a.keyboard.press("Escape");
     eq(await a.locator(".fp-pair-dialog").count(), 0, "no pairing prompt");
   });
 
-  await scenario("device B: Settings → Paste link (garbage → inline error; Paste button) → confirm → B converges", async () => {
+  await scenario("device B: Settings → Link a device… → Scan or paste (garbage → inline error; Paste button) → confirm → B converges", async () => {
     const b = await openApp(B);
     await until(() => linkHint(b).isVisible(), "first-run hint on B");
     await openSyncSettings(b);
     const sec = b.locator(".fp-settings-section", { hasText: "Sync & devices" });
     await sec.locator("button:has-text('Link a device…')").click();
-    await sec.locator("button:has-text('Paste link')").click();
-    const dlg = b.locator(".fp-paste-dialog");
+    const dlg = b.locator(".fp-linkdev-dialog");
     await dlg.waitFor();
+    await dlg.locator("[role=tab]", { hasText: "Scan or paste" }).click();
     await b.locator(".fp-paste-input").fill("definitely not a link");
     await b.keyboard.press("Enter");
     await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("Not a Foxpad device link"), "garbage rejected");
@@ -1222,7 +1238,7 @@ async function phaseLink(): Promise<void> {
     await until(async () => (await dlg.locator("[role=alert]").innerText()).includes("incomplete or damaged"), "truncated key rejected");
     // The Paste button reads the clipboard.
     await b.evaluate((u) => navigator.clipboard.writeText(`  ${u}\n`), url);
-    await dlg.locator("button:has-text('Paste')").first().click();
+    await dlg.locator(".fp-paste-form button:has-text('Paste')").click();
     await until(async () => (await b.locator(".fp-paste-input").inputValue()) === url, "pasted from clipboard");
     assertNoSync(B, "device B before confirming");
     await dlg.locator("button:has-text('Continue')").click();
@@ -1259,12 +1275,14 @@ async function phaseLink(): Promise<void> {
     eq(chunks.length, 0, "scanner chunks not loaded at startup");
     await until(() => linkHint(c).isVisible(), "first-run hint on C");
     await linkHint(c).locator("button").click();
-    await c.locator(".fp-linkdev-dialog button:has-text('Scan QR code')").click();
-    await c.locator(".fp-scan-dialog video").waitFor();
-    eq(await c.locator(".fp-scan-dialog video").getAttribute("playsinline"), "", "video is playsinline");
+    const dlg = c.locator(".fp-linkdev-dialog");
+    await dlg.waitFor();
+    await dlg.locator("button:has-text('Scan QR code')").click();
+    await dlg.locator("video").waitFor();
+    eq(await dlg.locator("video").getAttribute("playsinline"), "", "video is playsinline");
     const pair = c.locator(".fp-pair-dialog");
     await pair.waitFor({ timeout: 15_000 });
-    eq(await c.locator(".fp-scan-dialog").count(), 0, "scanner closed");
+    eq(await c.locator(".fp-linkdev-dialog").count(), 0, "link dialog closed after scan");
     // Linux Chrome has no BarcodeDetector: this exercised the lazily loaded JS decoder (the iOS Safari path).
     if (!(await c.evaluate(() => "BarcodeDetector" in window))) assert(chunks.some((u) => u.includes("/decode-")), "decoder chunk loaded on demand");
     // The camera was released when the scanner closed.
@@ -1279,7 +1297,7 @@ async function phaseLink(): Promise<void> {
     await C.close();
   });
 
-  await scenario("camera denied: clear message, Paste link fallback", async () => {
+  await scenario("camera denied: clear message, Try again button, and paste field right below focused", async () => {
     const D = await newContext();
     await D.addInitScript(() => {
       Object.defineProperty(navigator.mediaDevices ?? {}, "getUserMedia", {
@@ -1289,13 +1307,14 @@ async function phaseLink(): Promise<void> {
     });
     const d = await openApp(D);
     await runPalette(d, "link this device");
-    await d.locator(".fp-linkdev-dialog button:has-text('Scan QR code')").click();
-    const scan = d.locator(".fp-scan-dialog");
-    await until(async () => (await scan.locator(".fp-scan-msg").innerText()).includes("Camera access is blocked"), "denied message");
-    eq(await scan.locator(".fp-scan-frame").isVisible(), false, "no camera preview");
-    await scan.locator("button:has-text('Paste link instead')").click();
-    await d.locator(".fp-paste-dialog").waitFor();
+    const dlg = d.locator(".fp-linkdev-dialog");
+    await dlg.waitFor();
+    await dlg.locator("button:has-text('Scan QR code')").click();
+    await until(async () => (await dlg.locator(".fp-scan-msg").innerText()).includes("Camera access is blocked"), "denied message");
+    eq(await dlg.locator(".fp-scan-frame").isVisible(), false, "no camera preview");
+    assert(await dlg.locator("button:has-text('Try again')").isVisible(), "Try again button shown");
     eq(await d.evaluate(() => document.activeElement?.classList.contains("fp-paste-input")), true, "link field focused");
+    await shot(d, "52-link-dialog-join-denied");
     await d.keyboard.press("Escape");
     assertNoSync(D, "device D");
     await D.close();
