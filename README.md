@@ -4,11 +4,7 @@ An offline-first Markdown editor with optional end-to-end encrypted sync and pub
 
 **Try it live:** [foxpad.ragtag.workers.dev](https://foxpad.ragtag.workers.dev/)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshot-light.png">
-  <img alt="Foxpad editor showing a Markdown document with sidebar, checklist, and table" src="docs/screenshot-light.png">
-</picture>
+![Foxpad editor in light and dark mode](docs/screenshot.png)
 
 ## Features
 
@@ -55,3 +51,7 @@ For automated deploys via GitHub Actions (see [`.github/workflows/ci.yml`](.gith
 - `src/shared/` — wire protocol types and base64url helpers.
 
 See [CONTRACTS.md](CONTRACTS.md) for module interfaces and protocol details.
+
+## License
+
+[MIT](LICENSE)
