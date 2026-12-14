@@ -5,8 +5,7 @@
  *   fp-toolbar            root element (role=toolbar)
  *   fp-tb-group           group of related controls
  *   fp-tb-sep             vertical separator between groups
- *   fp-tb-btn             toolbar button (contains an .fp-icon svg or text)
- *   fp-tb-btn-text        button whose label is text rather than an icon
+ *   fp-tb-btn             toolbar button (contains an .fp-icon svg)
  *   fp-tb-select          block type <select>
  *   fp-tb-table-group     contextual table controls group (hidden unless cursor is in a table)
  *   fp-active             button state: format active at the selection (also aria-pressed=true)
@@ -50,56 +49,13 @@ import {
   toggleList,
 } from "./plugins";
 import { sanitizeHref, schema } from "./schema";
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-// 20x20 stroke icons (currentColor).
-const ICONS: Record<string, string> = {
-  undo: "M7 5 3 9l4 4M3 9h9a5 5 0 0 1 0 10h-2",
-  redo: "m13 5 4 4-4 4M17 9H8a5 5 0 0 0 0 10h2",
-  code: "m7 6-4 4 4 4M13 6l4 4-4 4",
-  link: "M8.5 11.5a3.5 3.5 0 0 0 5 0l2.5-2.5a3.5 3.5 0 0 0-5-5L10 5M11.5 8.5a3.5 3.5 0 0 0-5 0L4 11a3.5 3.5 0 0 0 5 5l1-1",
-  bullet: "M8 5h9M8 10h9M8 15h9M3.5 5h.01M3.5 10h.01M3.5 15h.01",
-  ordered: "M8 5h9M8 10h9M8 15h9M3 4l1-.5V7M3 13.5a1 1 0 1 1 1.6.8L3 16h2",
-  task: "M9 5h8M9 10h8M9 15h8M2.5 4.5l1.2 1.2L6 3.5M2.5 13.5h3v3h-3z",
-  quote: "M4 13V9a3 3 0 0 1 3-3M4 13h3v-3H4M11 13V9a3 3 0 0 1 3-3M11 13h3v-3h-3",
-  codeblock: "M3 4h14v12H3zM7 8l-2 2 2 2M13 8l2 2-2 2",
-  hr: "M3 10h14",
-  table: "M3 4h14v12H3zM3 8h14M3 12h14M8 4v12M12 4v12",
-  rowBefore: "M3 10h14v6H3zM10 2v6M7 5h6",
-  rowAfter: "M3 4h14v6H3zM10 12v6M7 15h6",
-  colBefore: "M10 3v14h6V3zM2 10h6M5 7v6",
-  colAfter: "M4 3v14h6V3zM12 10h6M15 7v6",
-  delRow: "M3 7h14v6H3zM8 8.5l4 3M12 8.5l-4 3",
-  delCol: "M7 3v14h6V3zM8.5 8l3 4M11.5 8l-3 4",
-  delTable: "M3 4h14v12H3zM7 7l6 6M13 7l-6 6",
-};
-
-function icon(name: string, doc: Document): SVGSVGElement {
-  const svg = doc.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 20 20");
-  svg.setAttribute("width", "18");
-  svg.setAttribute("height", "18");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.6");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("fp-icon");
-  const path = doc.createElementNS(SVG_NS, "path");
-  path.setAttribute("d", ICONS[name]);
-  svg.appendChild(path);
-  return svg;
-}
+import { svgIcon, type IconName } from "../ui/icons";
 
 interface ButtonSpec {
   id: string;
   title: string;
-  /** Icon name from ICONS, or text label (with `text: true`). */
-  label: string;
-  text?: boolean;
-  textStyle?: string;
+  /** Icon name from ICON (ui/icons). */
+  label: IconName;
   run: Command | ((view: EditorView) => void);
   /** If true, `run` receives the view directly instead of command args. */
   viewAction?: boolean;
@@ -327,13 +283,7 @@ export function createToolbar(mount: HTMLElement, getView: () => EditorView | nu
       b.title = spec.title;
       b.setAttribute("aria-label", spec.title);
       b.dataset.cmd = spec.id;
-      if (spec.text) {
-        b.classList.add("fp-tb-btn-text");
-        b.textContent = spec.label;
-        if (spec.textStyle) b.setAttribute("style", spec.textStyle);
-      } else {
-        b.appendChild(icon(spec.label, doc));
-      }
+      b.appendChild(svgIcon(spec.label, 18, doc));
       if (spec.active) b.setAttribute("aria-pressed", "false");
       b.addEventListener("mousedown", (e) => e.preventDefault()); // keep editor focus/selection
       b.addEventListener("click", () => run(spec));
@@ -387,12 +337,10 @@ export function createToolbar(mount: HTMLElement, getView: () => EditorView | nu
   blockGroup.className = "fp-tb-group";
   blockGroup.appendChild(select);
 
-  const markBtn = (id: string, title: string, label: string, mark: typeof m.strong, textStyle?: string, isText = true): ButtonSpec => ({
+  const markBtn = (id: string, title: string, label: IconName, mark: typeof m.strong): ButtonSpec => ({
     id,
     title,
     label,
-    text: isText,
-    textStyle,
     run: toggleMark(mark),
     active: (s) => isMarkActive(s, mark),
   });
@@ -406,10 +354,10 @@ export function createToolbar(mount: HTMLElement, getView: () => EditorView | nu
     blockGroup,
     sep(),
     group(
-      markBtn("bold", `Bold (${MOD}B)`, "B", m.strong, "font-weight:700"),
-      markBtn("italic", `Italic (${MOD}I)`, "I", m.em, "font-style:italic"),
-      markBtn("strike", `Strikethrough (${MOD}${isMac ? "⇧X" : "Shift+X"})`, "S", m.strike, "text-decoration:line-through"),
-      markBtn("code", `Inline code (${MOD}E)`, "code", m.code, undefined, false),
+      markBtn("bold", `Bold (${MOD}B)`, "bold", m.strong),
+      markBtn("italic", `Italic (${MOD}I)`, "italic", m.em),
+      markBtn("strike", `Strikethrough (${MOD}${isMac ? "⇧X" : "Shift+X"})`, "strike", m.strike),
+      markBtn("code", `Inline code (${MOD}E)`, "code", m.code),
       {
         id: "link",
         title: `Link (${MOD}K)`,

@@ -14,6 +14,7 @@ import "../styles/link-device.css";
 import { toBase64Url } from "../../shared/base64";
 import { buildPairingUrl } from "../crypto/e2ee";
 import { h, openDialog, type DialogHandle } from "./dialog";
+import { ICON, svgIcon } from "./icons";
 import { parsePairingInput } from "./pairing-input";
 import type { ScannerHandle } from "./qr-scan";
 import { ALREADY_LINKED, copyText, linkDevice, vaultFingerprint, type LinkApp } from "./settings";
@@ -30,25 +31,6 @@ function btn(label: string, variant: "" | "primary", onClick?: () => void): HTML
   const b = h("button", { type: "button", class: `fp-btn${variant ? ` fp-btn-${variant}` : ""}`, text: label });
   if (onClick) b.addEventListener("click", onClick);
   return b;
-}
-
-/** Small 18x18 stroke icon for the Scan QR button. */
-function scanIcon(): SVGSVGElement {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 20 20");
-  svg.setAttribute("width", "16");
-  svg.setAttribute("height", "16");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.7");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("fp-icon");
-  const p = document.createElementNS(SVG_NS, "path");
-  p.setAttribute("d", "M3 7V4.5A1.5 1.5 0 0 1 4.5 3H7M13 3h2.5A1.5 1.5 0 0 1 17 4.5V7M17 13v2.5a1.5 1.5 0 0 1-1.5 1.5H13M7 17H4.5A1.5 1.5 0 0 1 3 15.5V13M6.5 10h7");
-  svg.append(p);
-  return svg;
 }
 
 /** QR code as an SVG element (built via DOM APIs, no innerHTML). */
@@ -151,10 +133,10 @@ export function openLinkDialog(app: LinkApp, opts: LinkDialogOptions = {}): void
 
   /* ---------- Join panel ("Scan or paste") ---------- */
   const scanArea = h("div", { class: "fp-scan-area" });
-  const scanBtn = h("button", { type: "button", class: "fp-btn fp-btn-primary fp-scan-start" }, scanIcon(), "Scan QR code");
+  const scanBtn = h("button", { type: "button", class: "fp-btn fp-btn-primary fp-scan-start" }, svgIcon(ICON.scan, 16), "Scan QR code");
   const resetScanArea = () => {
     scanBtn.disabled = false;
-    scanBtn.replaceChildren(scanIcon(), "Scan QR code");
+    scanBtn.replaceChildren(svgIcon(ICON.scan, 16), "Scan QR code");
     scanArea.replaceChildren(scanBtn);
   };
   resetScanArea();

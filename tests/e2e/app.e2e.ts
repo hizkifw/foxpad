@@ -142,9 +142,13 @@ const editor = (p: Page) => p.locator("#fp-editor .ProseMirror");
 const editorText = (p: Page) => editor(p).innerText();
 const titleOf = (p: Page) => p.locator("#fp-title").inputValue();
 const sidebarTitles = (p: Page) => p.locator(".fp-sb-list .fp-doc-title").allInnerTexts();
-const status = (p: Page) => p.locator("#fp-status").getAttribute("data-state");
-/** Exact sync status; "local" = sync is turned off on this device. */
-const syncOf = (p: Page) => p.locator("#fp-status").getAttribute("data-sync");
+/**
+ * Exact sync status, mirrored on <html data-sync> (there is no visible status pill): "local" = sync is turned off
+ * on this device; otherwise "connecting" | "syncing" | "synced" | "offline" | "error".
+ */
+const syncOf = (p: Page) => p.evaluate(() => document.documentElement.dataset.sync ?? null);
+/** The persistent "sync is failing" toast (only ever shown while sync is on). */
+const syncErrorToast = (p: Page) => p.locator('#fp-toasts [data-toast-id="sync-error"]');
 
 async function openSyncSettings(p: Page): Promise<void> {
   await p.locator(".fp-sb-head [aria-label=Settings]").click();
@@ -324,8 +328,16 @@ async function phase1(): Promise<void> {
     await shot(p, "01-welcome-light");
     // Local-only by default: no connection to the sync relay at all.
     eq(await syncOf(p), "local", "sync status");
-    eq(await p.locator("#fp-status").innerText(), "Local only", "status label");
-    eq(await p.locator("#fp-status").getAttribute("title"), "Sync is off. Link a device in Settings to turn it on.", "status tooltip");
+    // No top-right sync indicator; the top bar has a Share button for the open doc instead.
+    eq(await p.locator("#fp-status").count(), 0, "no top-right sync indicator");
+    assert(await p.locator("#fp-share-btn").isVisible(), "top-right Share button visible while a doc is open");
+    eq(await p.locator("#fp-share-btn").getAttribute("data-published"), null, "Share button not marked published");
+    // Import is an icon-only button tucked beside New document; no sidebar footer.
+    eq(await p.locator(".fp-sb-foot").count(), 0, "no sidebar footer");
+    const importBtn = p.locator(".fp-sb-new-row .fp-sb-import");
+    assert(await importBtn.isVisible(), "import button beside New document");
+    eq((await importBtn.innerText()).trim(), "", "import button is icon-only");
+    eq(await importBtn.getAttribute("aria-label"), "Import Markdown (.md)", "import button accessible name");
     await p.waitForTimeout(1000);
     assertNoSync(ctx, "first launch");
   });
@@ -534,6 +546,10 @@ async function phase1(): Promise<void> {
     await p.keyboard.press(`${MOD}+End`);
     await p.keyboard.type(" offline edit");
     await shot(p, "04-offline");
+    // Sync is off: going offline is not a sync failure, so the persistent toast never shows (grace period is 3 s).
+    await p.waitForTimeout(3500);
+    eq(await syncOf(p), "local", "still local-only while offline");
+    eq(await syncErrorToast(p).count(), 0, "no sync-error toast while sync is off");
     await setOffline(ctx, false);
     // Sync is off on this device: coming back online changes nothing.
     await p.waitForTimeout(1500);
@@ -640,6 +656,154 @@ async function phase1(): Promise<void> {
     await p.keyboard.press("Escape");
   });
 
+  await scenario("nested notes: sub-notes, breadcrumbs, collapse/expand, Move to…, drag-and-drop, trash keeps sub-notes + Undo, reload", async () => {
+    const exact = (t: string) => new RegExp(`^${t}$`); // titles here have no regex metacharacters
+    /** The sidebar row (.fp-doc) of the doc titled `t`. */
+    const row = (t: string) => p.locator(".fp-sb-list .fp-doc").filter({ has: p.locator(".fp-doc-title", { hasText: exact(t) }) });
+    const idOf = async (t: string) => {
+      const id = await row(t).getAttribute("data-id");
+      assert(id, `id of ${t}`);
+      return id;
+    };
+    const item = (id: string) => p.locator(`.fp-sb-list .fp-tree-item[data-tree-id="${id}"]`);
+    const levelOf = (id: string) => item(id).getAttribute("aria-level");
+    /** Title of the tree parent of doc `id` (null at top level). */
+    const parentTitleOf = (id: string) =>
+      item(id).evaluate(
+        (li) => li.parentElement?.closest(".fp-tree-item")?.querySelector(":scope > .fp-doc .fp-doc-title")?.textContent ?? null,
+      );
+    /** Child `childId` sits directly in `parentId`'s .fp-tree-children group, at `level`. */
+    const nestedIn = (parentId: string, childId: string, level: number) =>
+      p
+        .locator(`.fp-sb-list .fp-tree-item[data-tree-id="${parentId}"] > .fp-tree-children > .fp-tree-item[data-tree-id="${childId}"][aria-level="${level}"]`)
+        .count()
+        .then((n) => n === 1);
+    async function newSubNote(parent: string, title: string, body: string): Promise<void> {
+      const before = await p.locator(".fp-sb-list .fp-doc").count();
+      await row(parent).hover();
+      await row(parent).locator(".fp-doc-add").click();
+      await until(async () => (await p.locator(".fp-sb-list .fp-doc").count()) === before + 1, `sub-note in ${parent}`);
+      await until(async () => (await titleOf(p)) === "" && (await editorText(p)).trim() === "", "new sub-note opened");
+      await p.click("#fp-title");
+      await p.keyboard.type(title);
+      await p.keyboard.press("Enter");
+      await p.keyboard.type(body);
+      await until(async () => (await row(title).count()) === 1, `${title} in sidebar`);
+    }
+
+    // Parent + child via the row's "+" button.
+    await newDoc(p, "Projects", "projects body");
+    const projectsId = await idOf("Projects");
+    eq(await row("Projects").locator(".fp-doc-add").getAttribute("aria-label"), "New sub-note in Projects", "+ button label");
+    await newSubNote("Projects", "Alpha", "alpha body");
+    const alphaId = await idOf("Alpha");
+    eq(await levelOf(projectsId), "1", "Projects at top level");
+    await until(() => nestedIn(projectsId, alphaId, 2), "Alpha inside Projects' .fp-tree-children at aria-level 2");
+    eq(await item(projectsId).getAttribute("aria-expanded"), "true", "Projects expanded");
+    eq(await item(alphaId).getAttribute("aria-expanded"), null, "leaf has no aria-expanded");
+    eq(await p.locator(".fp-sb-list ul[role=tree]").count(), 1, "one tree");
+    eq(await item(projectsId).locator(":scope > .fp-tree-children").getAttribute("role"), "group", "children group role");
+
+    // Breadcrumbs above a nested doc's title; clicking one opens that ancestor.
+    const crumbs = p.locator("#fp-breadcrumbs");
+    eq(await titleOf(p), "Alpha", "Alpha open");
+    assert(await crumbs.isVisible(), "breadcrumbs visible for a nested doc");
+    eq((await crumbs.locator(".fp-breadcrumb-btn").allInnerTexts()).join(" / "), "Projects", "breadcrumb path");
+    await shot(p, "21-nested-breadcrumbs");
+    await crumbs.locator(".fp-breadcrumb-btn", { hasText: "Projects" }).click();
+    await until(async () => (await titleOf(p)) === "Projects", "breadcrumb opened Projects");
+    await until(async () => !(await crumbs.isVisible()), "no breadcrumbs on a top-level doc");
+    eq(await row("Projects").getAttribute("class").then((c) => c?.includes("fp-doc-active")), true, "Projects row active");
+
+    // Collapse / expand.
+    const toggle = row("Projects").locator(".fp-doc-toggle");
+    eq(await toggle.getAttribute("aria-label"), "Collapse Projects", "toggle label (expanded)");
+    await toggle.click();
+    await until(async () => (await item(projectsId).getAttribute("aria-expanded")) === "false", "Projects collapsed");
+    eq(await row("Alpha").count(), 0, "Alpha hidden while collapsed");
+    eq(await item(projectsId).locator(".fp-tree-children").count(), 0, "no children group while collapsed");
+    eq(await row("Projects").locator(".fp-doc-toggle").getAttribute("aria-label"), "Expand Projects", "toggle label (collapsed)");
+    await row("Projects").locator(".fp-doc-toggle").click();
+    await until(async () => (await item(projectsId).getAttribute("aria-expanded")) === "true", "Projects expanded again");
+    await until(() => nestedIn(projectsId, alphaId, 2), "Alpha back inside Projects");
+
+    // Move to… dialog: the doc itself is not a destination; Top level moves it out.
+    await row("Alpha").locator(".fp-doc-more").click();
+    await p.click('.fp-menu-item:text("Move to…")');
+    const mv = p.locator(".fp-move-dialog");
+    await mv.waitFor();
+    eq(await p.evaluate(() => document.activeElement?.classList.contains("fp-move-search")), true, "filter field focused");
+    const dests = await mv.locator(".fp-move-item .fp-move-title").allInnerTexts();
+    eq(dests[0], "Top level", "Top level listed first");
+    assert(dests.includes("Projects"), `Projects is a destination: ${JSON.stringify(dests)}`);
+    assert(!dests.includes("Alpha"), `Alpha listed as its own destination: ${JSON.stringify(dests)}`);
+    eq(await mv.locator(".fp-move-item-current .fp-move-title").innerText(), "Projects", "current parent marked");
+    await shot(p, "22-move-dialog");
+    await mv.locator(".fp-move-item", { has: p.locator(".fp-move-title", { hasText: exact("Top level") }) }).click();
+    await until(async () => (await mv.count()) === 0, "move dialog closed");
+    await until(async () => (await levelOf(alphaId)) === "1", "Alpha moved to aria-level 1");
+    eq(await parentTitleOf(alphaId), null, "Alpha at top level");
+    eq(await item(projectsId).getAttribute("aria-expanded"), null, "Projects is a leaf now");
+    await until(async () => (await p.locator(".fp-toast", { hasText: "Moved “Alpha” to top level." }).count()) === 1, "move toast");
+
+    // Drag Alpha back onto Projects.
+    await row("Alpha").dragTo(row("Projects"));
+    await until(() => nestedIn(projectsId, alphaId, 2), "Alpha dragged back inside Projects at aria-level 2");
+    await until(async () => (await p.locator(".fp-toast", { hasText: "Moved “Alpha” into “Projects”." }).count()) === 1, "drop toast");
+    eq(await p.locator(".fp-doc-dragging, .fp-doc-drop-target").count(), 0, "drag state cleared");
+
+    // Grandchild.
+    await newSubNote("Alpha", "Subtask", "subtask body");
+    const subId = await idOf("Subtask");
+    await until(() => nestedIn(alphaId, subId, 3), "Subtask inside Alpha at aria-level 3");
+    eq((await crumbs.locator(".fp-breadcrumb-btn").allInnerTexts()).join(" / "), "Projects / Alpha", "grandchild breadcrumb path");
+
+    // Trashing the parent keeps its sub-notes (promoted); Undo restores the nesting.
+    await row("Projects").locator(".fp-doc-more").click();
+    await p.click('.fp-menu-item:text("Move to trash")');
+    const trashToast = p.locator(".fp-toast", { hasText: "Moved “Projects” to trash. Its sub-notes were kept." });
+    await trashToast.waitFor();
+    await until(async () => (await row("Projects").count()) === 0, "Projects left the list");
+    await until(async () => (await levelOf(alphaId)) === "1", "Alpha promoted to aria-level 1");
+    eq(await parentTitleOf(alphaId), null, "Alpha at top level");
+    await until(() => nestedIn(alphaId, subId, 2), "Subtask still under Alpha at aria-level 2");
+    assert(await row("Alpha").isVisible(), "Alpha visible");
+    assert(await row("Subtask").isVisible(), "Subtask visible");
+    await openTrash(p);
+    eq(JSON.stringify(await trashTitles(p)), JSON.stringify(["Projects"]), "only Projects in the trash");
+    await shot(p, "23-trash-keeps-subnotes");
+    await trashToast.locator(".fp-toast-action", { hasText: "Undo" }).click();
+    await until(async () => (await row("Projects").count()) === 1, "Projects restored");
+    await until(async () => (await titleOf(p)) === "Projects", "Undo opens Projects");
+    await until(() => nestedIn(projectsId, alphaId, 2), "Alpha nested under Projects again");
+    await until(() => nestedIn(alphaId, subId, 3), "Subtask nested under Alpha again");
+    eq(await levelOf(projectsId), "1", "Projects at top level");
+    await until(() => p.locator(".fp-trash").evaluate((el) => (el as HTMLElement).hidden), "trash empty again");
+
+    // Collapse Alpha (device-local state), then reload: hierarchy and collapse state persist.
+    await row("Alpha").locator(".fp-doc-toggle").click();
+    await until(async () => (await item(alphaId).getAttribute("aria-expanded")) === "false", "Alpha collapsed");
+    await p.waitForTimeout(800); // debounced persistence
+    await p.reload();
+    await p.waitForSelector("#fp-editor .ProseMirror");
+    await until(async () => (await titleOf(p)) === "Projects", "Projects still active after reload");
+    await until(() => nestedIn(projectsId, alphaId, 2), "Alpha under Projects after reload");
+    eq(await levelOf(projectsId), "1", "Projects at top level after reload");
+    eq(await item(alphaId).getAttribute("aria-expanded"), "false", "Alpha still collapsed after reload");
+    eq(await row("Subtask").count(), 0, "Subtask hidden under collapsed Alpha");
+    await row("Alpha").locator(".fp-doc-toggle").click();
+    await until(() => nestedIn(alphaId, subId, 3), "Subtask under Alpha after reload");
+    // Opening a doc inside a collapsed branch expands its ancestors.
+    await row("Projects").locator(".fp-doc-toggle").click();
+    await until(async () => (await row("Subtask").count()) === 0, "Projects collapsed");
+    await p.keyboard.press(`${MOD}+p`);
+    await p.locator(".fp-palette-input").fill("Subtask");
+    await p.keyboard.press("Enter");
+    await until(async () => (await titleOf(p)) === "Subtask", "palette opened Subtask");
+    await until(() => nestedIn(alphaId, subId, 3), "ancestors expanded for the open doc");
+    eq((await editorText(p)).trim(), "subtask body", "Subtask content after reload");
+  });
+
   await scenario("phase 1 never contacted the sync relay", async () => {
     assertNoSync(ctx, "phase 1");
   });
@@ -673,7 +837,7 @@ async function pairingUrl(p: Page): Promise<string> {
 let fingerprintA = "";
 
 async function waitSynced(...pages: Page[]): Promise<void> {
-  for (const p of pages) await until(async () => (await status(p)) === "synced", "status synced", 20_000);
+  for (const p of pages) await until(async () => (await syncOf(p)) === "synced", "status synced", 20_000);
 }
 
 async function docSet(p: Page): Promise<string> {
@@ -775,7 +939,8 @@ async function phase2(): Promise<void> {
     await C.close();
     await setOffline(A, true);
     await setOffline(B, true);
-    await until(async () => (await status(a)) === "local" && (await status(b)) === "local", "both offline");
+    await until(async () => (await syncOf(a)) === "offline" && (await syncOf(b)) === "offline", "both offline");
+    eq(await syncErrorToast(a).count(), 0, "no sync-error toast during the offline grace period");
     await editor(a).click();
     await a.keyboard.press(`${MOD}+Home`);
     await a.keyboard.type("A-OFFLINE-START ");
@@ -785,9 +950,23 @@ async function phase2(): Promise<void> {
     await newDoc(a, "Offline from A", "made by A");
     await newDoc(b, "Offline from B", "made by B");
     await a.waitForTimeout(800);
+    // Sync is on and failing: after the 3 s grace period a persistent warning with a Settings action appears.
+    for (const [pg, name] of [[a, "A"], [b, "B"]] as const) {
+      const t = pg.locator('#fp-toasts [data-toast-id="sync-error"][data-persistent="true"]');
+      await until(() => t.isVisible(), `persistent sync-error toast on ${name}`, 10_000);
+      assert((await t.innerText()).includes("changes are saved locally"), `toast text on ${name}: ${await t.innerText()}`);
+      eq(await t.locator(".fp-toast-action").innerText(), "Settings", `Settings action on ${name}`);
+      eq(await t.getAttribute("role"), "alert", `toast role on ${name}`);
+    }
+    await shot(a, "20-sync-error-toast");
+    // Still there well past the normal auto-dismiss time of a transient toast.
+    await a.waitForTimeout(4500);
+    eq(await syncErrorToast(a).count(), 1, "persistent toast stays");
     await setOffline(A, false);
     await setOffline(B, false);
     await waitSynced(a, b);
+    // Recovering dismisses it automatically.
+    for (const pg of [a, b]) await until(async () => (await syncErrorToast(pg).count()) === 0, "sync-error toast dismissed after recovery");
     await until(async () => (await docSet(a)) === (await docSet(b)), "doc lists converge", 20_000);
     const set = await docSet(a);
     assert(set.includes("Offline from A") && set.includes("Offline from B"), "both new docs");
@@ -909,16 +1088,31 @@ async function phase3(): Promise<void> {
   await newDoc(p, "Pub doc", "Published **body** PUB-MARKER");
   await p.waitForTimeout(600);
 
-  async function publish(kind: "public" | "private"): Promise<string> {
-    await p.locator(".fp-sb-list .fp-doc", { hasText: "Pub doc" }).locator(".fp-doc-more").click();
-    await p.click('.fp-menu-item:text("Publish…")');
+  const shareBtn = p.locator("#fp-share-btn");
+  const published = () => shareBtn.getAttribute("data-published");
+
+  /** Opens the Publish dialog for "Pub doc" through the top-right Share button. */
+  async function openShare(): Promise<void> {
+    await openDocByTitle(p, "Pub doc");
+    await shareBtn.click();
     await p.waitForSelector(".fp-publish-dialog");
+    eq(await p.locator(".fp-publish-dialog .fp-publish-doc strong").innerText(), "Pub doc", "publish dialog is for the active doc");
+  }
+  async function publish(kind: "public" | "private"): Promise<string> {
+    await openShare();
     await p.check(`.fp-publish-dialog input[value=${kind}]`);
     await p.click(`.fp-publish-dialog button:has-text("${kind === "public" ? "Publish public page" : "Create private link"}")`);
     const input = p.locator(".fp-publish-dialog .fp-pair-url");
     await input.waitFor({ timeout: 10_000 });
     const url = await input.inputValue();
     await shot(p, `13-publish-${kind}`);
+    // The Share button marks the published doc (public page vs private link).
+    await until(async () => (await published()) === kind, `Share button data-published=${kind}`);
+    eq(
+      await shareBtn.getAttribute("aria-label"),
+      kind === "public" ? "Shared as public page — manage sharing" : "Shared via private link — manage sharing",
+      "Share button label",
+    );
     return url;
   }
   async function unpublish(): Promise<void> {
@@ -926,10 +1120,35 @@ async function phase3(): Promise<void> {
     await p.click('.fp-dialog:not(.fp-publish-dialog) button:has-text("Unpublish")');
     await until(async () => (await p.locator(".fp-publish-dialog .fp-pair-url").count()) === 0, "unpublished");
     await p.keyboard.press("Escape");
+    await until(async () => (await published()) === null, "Share button data-published removed");
+    eq(await shareBtn.getAttribute("aria-label"), "Share document", "Share button label after unpublish");
   }
 
-  await scenario("public publish → /p/:slug renders with strict CSP; unpublish → 404", async () => {
+  await scenario("top-right Share button opens Publish for the active doc; unpublished docs aren't marked", async () => {
+    assert(await shareBtn.isVisible(), "Share button visible");
+    eq(await published(), null, "not published yet");
+    // Opens the dialog for whichever doc is active, not a fixed one.
+    await openDocByTitle(p, "Welcome to Foxpad");
+    await shareBtn.click();
+    const dlg = p.locator(".fp-publish-dialog");
+    await dlg.waitFor();
+    eq(await dlg.locator(".fp-publish-doc strong").innerText(), "Welcome to Foxpad", "dialog for Welcome");
+    await p.keyboard.press("Escape");
+    await until(async () => (await dlg.count()) === 0, "dialog closed");
+    await openShare();
+    eq(await p.locator(".fp-publish-dialog .fp-pair-url").count(), 0, "no link before publishing");
+    await p.keyboard.press("Escape");
+    await until(async () => (await dlg.count()) === 0, "dialog closed");
+  });
+
+  await scenario("public publish (via Share button) → /p/:slug renders with strict CSP; Share marked public; unpublish → 404", async () => {
     const url = await publish("public");
+    // The mark follows the active doc: another (unpublished) doc clears it, coming back restores it.
+    await p.keyboard.press("Escape");
+    await openDocByTitle(p, "Welcome to Foxpad");
+    eq(await published(), null, "unpublished doc not marked");
+    await openShare();
+    eq(await published(), "public", "marked again on the published doc");
     assert(/\/p\/[\w-]+$/.test(url), `public url ${url}`);
     const viewer = await newContext();
     const v = await viewer.newPage();
@@ -953,7 +1172,7 @@ async function phase3(): Promise<void> {
     await viewer.close();
   });
 
-  await scenario("private link → /s/:slug#key decrypts; without key shows message; unpublish → gone", async () => {
+  await scenario("private link (via Share button) → /s/:slug#key decrypts; Share marked private; without key shows message; unpublish → gone", async () => {
     const url = await publish("private");
     assert(/\/s\/[\w-]+#.+/.test(url), `private url ${url}`);
     const viewer = await newContext();
@@ -1066,8 +1285,8 @@ async function phase4(): Promise<void> {
 
   await scenario("Show link in the follower tab turns sync on in the leader (no reload)", async () => {
     await pairingUrl(t2);
-    await until(async () => (await status(t1)) === "synced", "leader synced", 20_000);
-    await until(async () => (await status(t2)) === "synced", "follower shows the leader's sync status", 20_000);
+    await until(async () => (await syncOf(t1)) === "synced", "leader synced", 20_000);
+    await until(async () => (await syncOf(t2)) === "synced", "follower shows the leader's sync status", 20_000);
     assert(traffic(t1).sockets > 0, "leader tab opened the sync connection");
     eq(traffic(t2).sockets, 0, "follower tab opened no sync connection");
     eq(await role(t1), "leader", "t1 still leads");
@@ -1104,7 +1323,7 @@ async function phase4(): Promise<void> {
     await deleteForever(follower, "Tab purge");
     await until(async () => !(await trashTitles(leader)).includes("Tab purge"), "leader dropped it");
     await until(async () => !(await idbDump(leader)).includes("TAB-PURGE-MARKER"), "leader deleted the stored state");
-    await until(async () => (await status(leader)) === "synced", "relay purge done", 20_000);
+    await until(async () => (await syncOf(leader)) === "synced", "relay purge done", 20_000);
     await follower.reload();
     await follower.waitForSelector("#fp-editor .ProseMirror", { timeout: 15_000 });
     assert(!(await trashTitles(follower)).includes("Tab purge") && !(await sidebarTitles(follower)).includes("Tab purge"), "back after reload");
@@ -1116,7 +1335,7 @@ async function phase4(): Promise<void> {
     await leader.close();
     await until(async () => (await role(other)) === "leader", "remaining tab promoted");
     await newDoc(other, "After leader closed", "still syncing");
-    await until(async () => (await status(other)) === "synced", "synced after promotion", 20_000);
+    await until(async () => (await syncOf(other)) === "synced", "synced after promotion", 20_000);
     const url = await pairingUrl(other);
     const D = await newContext();
     const d = await D.newPage();

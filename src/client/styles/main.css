@@ -1,6 +1,6 @@
 /*
- * Foxpad app shell styles: theme variables, layout, sidebar, topbar, title, status, toasts, palette,
- * menus, dialogs (shared with settings/publish), drop overlay and mobile drawer.
+ * Foxpad app shell styles: theme variables, layout, sidebar (doc tree), topbar (Share button), breadcrumbs, title,
+ * toasts, palette, menus, dialogs (shared with settings/publish/move), drop overlay and mobile drawer.
  * Editor structural styles live in editor.css and consume the --fp-* color variables defined here.
  */
 
@@ -166,34 +166,26 @@ kbd {
 }
 .fp-icon-btn:hover { background: var(--fp-hover); color: var(--fp-fg); }
 
-/* ---------- Sync status ---------- */
-.fp-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+/* ---------- Share button (top bar) ---------- */
+.fp-share-btn {
   flex: none;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  color: var(--fp-muted);
-  white-space: nowrap;
-  cursor: default;
-  user-select: none;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px;
+  color: var(--fp-fg);
 }
-.fp-status-dot {
-  width: 8px;
-  height: 8px;
+.fp-share-btn .fp-icon { color: var(--fp-muted); }
+.fp-share-btn:hover:not(:disabled) .fp-icon { color: var(--fp-fg); }
+.fp-share-dot {
+  display: none;
+  flex: none;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  border: 1.5px solid var(--fp-muted);
-  background: transparent;
 }
-.fp-status[data-state="syncing"] .fp-status-dot {
-  border-color: var(--fp-accent);
-  background: var(--fp-accent);
-  animation: fp-pulse 1.4s ease-in-out infinite;
-}
-.fp-status[data-state="synced"] .fp-status-dot { border-color: var(--fp-ok); background: var(--fp-ok); }
-@keyframes fp-pulse { 50% { opacity: 0.35; } }
+.fp-share-btn[data-published] .fp-share-dot { display: inline-block; }
+.fp-share-btn[data-published="public"] .fp-share-dot { background: var(--fp-accent); }
+.fp-share-btn[data-published="private"] .fp-share-dot { background: var(--fp-ok); }
 
 /* ---------- Vim mode indicator ---------- */
 .fp-vim-status {
@@ -240,6 +232,38 @@ kbd {
   color: var(--fp-fg);
   font: 500 11.5px/1.3 var(--fp-font-mono);
 }
+
+/* ---------- Breadcrumbs (nested docs, above the title) ---------- */
+.fp-breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 8px -5px;
+  font-family: var(--fp-font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--fp-muted);
+}
+.fp-breadcrumb-btn {
+  max-width: 200px;
+  padding: 2px 5px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fp-breadcrumb-btn:hover {
+  color: var(--fp-fg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.fp-breadcrumb-sep { opacity: 0.55; user-select: none; }
 
 /* ---------- Title ---------- */
 .fp-title {
@@ -290,18 +314,54 @@ kbd {
 .fp-brand { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; font-weight: 650; letter-spacing: 0.01em; }
 .fp-brand img { border-radius: 5px; }
 .fp-sb-actions { display: flex; flex-direction: column; gap: 8px; padding: 4px 12px 10px; }
-.fp-sb-new { justify-content: center; width: 100%; }
+.fp-sb-new-row { display: flex; align-items: center; gap: 6px; }
+.fp-sb-new { flex: 1 1 auto; justify-content: center; min-width: 0; }
+.fp-sb-import { flex: none; width: 32px; height: 32px; min-height: 32px; padding: 0; color: var(--fp-muted); }
+.fp-sb-import:hover:not(:disabled) { color: var(--fp-fg); }
 .fp-sb-search { position: relative; }
 .fp-sb-search .fp-icon { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: var(--fp-muted); }
 .fp-sb-search .fp-input { width: 100%; padding-left: 30px; background: var(--fp-bg); }
 .fp-sb-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 8px 12px; }
 .fp-sb-empty { margin: 12px 8px; font-size: 13px; color: var(--fp-muted); }
 .fp-doclist { list-style: none; margin: 0; padding: 0; }
-.fp-doc { position: relative; display: flex; align-items: center; border-radius: 6px; }
+.fp-tree-children { list-style: none; margin: 1px 0 0; padding: 0; position: relative; }
+.fp-tree-item { list-style: none; }
+.fp-tree-item + .fp-tree-item { margin-top: 1px; }
+/*
+ * One row per doc. Nesting is drawn with left padding (--fp-depth, set by the sidebar) rather than by indenting the
+ * lists, so hover/active highlights always span the full sidebar width. Very deep levels stop shifting at 6.
+ */
+.fp-doc {
+  --fp-row-bg: transparent;
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding-left: calc(4px + min(var(--fp-depth, 0), 6) * 14px);
+  border-radius: 6px;
+  background: var(--fp-row-bg);
+}
 .fp-doc + .fp-doc { margin-top: 1px; }
-.fp-doc:hover { background: var(--fp-hover); }
+.fp-doc:hover { --fp-row-bg: var(--fp-hover); }
 .fp-doc-active,
-.fp-doc-active:hover { background: var(--fp-selected); }
+.fp-doc-active:hover { --fp-row-bg: var(--fp-selected); }
+.fp-doc-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fp-muted);
+  cursor: pointer;
+}
+.fp-doc-toggle:hover { background: var(--fp-hover); color: var(--fp-fg); }
+.fp-doc-toggle .fp-icon { transition: transform 0.14s ease; }
+.fp-doc-toggle[data-expanded="true"] .fp-icon { transform: rotate(90deg); }
+.fp-doc-toggle-spacer { flex: none; width: 20px; }
 .fp-doc-open {
   flex: 1 1 auto;
   min-width: 0;
@@ -309,16 +369,26 @@ kbd {
   grid-template-columns: minmax(0, 1fr) auto;
   column-gap: 8px;
   align-items: baseline;
-  padding: 6px 4px 6px 10px;
+  padding: 6px 8px 6px 2px;
   border: none;
   border-radius: 6px;
   background: none;
   text-align: left;
   cursor: pointer;
 }
+/* Flat rows (search results) have no toggle/spacer: keep the title where it always was. */
+.fp-doc:not(.fp-doc-trashed) > .fp-doc-open:first-child { padding-left: 6px; }
 .fp-doc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
 .fp-doc-active .fp-doc-title { font-weight: 600; }
 .fp-doc-time { font-size: 11.5px; color: var(--fp-muted); white-space: nowrap; }
+.fp-doc-path {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  color: var(--fp-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .fp-doc-snippet {
   grid-column: 1 / -1;
   margin-top: 2px;
@@ -330,14 +400,31 @@ kbd {
   -webkit-line-clamp: 2;
   line-clamp: 2;
 }
+/*
+ * Row actions (+ sub-note, ⋯ menu). With a pointer they float over the right end of the first line and fade in on
+ * hover/focus; the timestamp steps aside and the title ellipsizes before them, so deep titles never get crushed.
+ * They are only ever hidden with opacity (never display: none), so keyboard focus and scripted clicks always work.
+ */
+.fp-doc-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 1px;
+  border-radius: 5px;
+  background: transparent;
+}
+.fp-doc-add,
 .fp-doc-more {
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  margin-right: 2px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: none;
   border-radius: 5px;
   background: transparent;
@@ -345,11 +432,53 @@ kbd {
   cursor: pointer;
   opacity: 0;
 }
+.fp-doc:hover .fp-doc-add,
 .fp-doc:hover .fp-doc-more,
+.fp-doc:focus-within .fp-doc-add,
+.fp-doc:focus-within .fp-doc-more,
+.fp-doc-add:focus-visible,
 .fp-doc-more:focus-visible,
 .fp-doc-more[aria-expanded="true"] { opacity: 1; }
+.fp-doc-actions:has(.fp-doc-more[aria-expanded="true"]) .fp-doc-add { opacity: 1; }
+.fp-doc-add:hover,
 .fp-doc-more:hover { background: var(--fp-hover); color: var(--fp-fg); }
-@media (hover: none) { .fp-doc-more { opacity: 1; } }
+.fp-doc:has(.fp-doc-actions):is(:hover, :focus-within) .fp-doc-time,
+.fp-doc:has(.fp-doc-more[aria-expanded="true"]) .fp-doc-time { display: none; }
+.fp-doc:has(.fp-doc-actions):is(:hover, :focus-within) .fp-doc-title,
+.fp-doc:has(.fp-doc-more[aria-expanded="true"]) .fp-doc-title { padding-right: 52px; }
+@media (hover: none) {
+  /* Touch: no hover to reveal them, so the actions sit in the row, always visible. */
+  .fp-doc-actions { position: static; margin-right: 2px; background: none; }
+  .fp-doc-add,
+  .fp-doc-more { opacity: 1; }
+  .fp-doc:has(.fp-doc-actions):is(:hover, :focus-within) .fp-doc-time,
+  .fp-doc:has(.fp-doc-more[aria-expanded="true"]) .fp-doc-time { display: inline; }
+  .fp-doc:has(.fp-doc-actions):is(:hover, :focus-within) .fp-doc-title,
+  .fp-doc:has(.fp-doc-more[aria-expanded="true"]) .fp-doc-title { padding-right: 0; }
+}
+/* Drag & drop nesting. */
+.fp-doc-dragging { opacity: 0.45; }
+.fp-doc-drop-target,
+.fp-doc-drop-target:hover {
+  --fp-row-bg: var(--fp-selected);
+  outline: 2px solid var(--fp-accent);
+  outline-offset: -2px;
+}
+.fp-sb-root-drop {
+  margin: 0 2px 6px;
+  padding: 6px 10px;
+  border: 1.5px dashed var(--fp-border);
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--fp-muted);
+  text-align: center;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.fp-sb-root-drop.fp-drop-over {
+  border-color: var(--fp-accent);
+  background: var(--fp-selected);
+  color: var(--fp-accent);
+}
 .fp-doc-rename { width: 100%; margin: 2px 0; height: 32px; }
 .fp-trash { margin-top: 16px; border-top: 1px solid var(--fp-border); padding-top: 8px; }
 .fp-trash summary {
@@ -362,7 +491,8 @@ kbd {
 }
 .fp-trash summary:hover { background: var(--fp-hover); }
 .fp-trash-list { margin-top: 4px; }
-.fp-doc-trashed .fp-doc-open { cursor: default; opacity: 0.8; grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
+.fp-doc-trashed { padding-left: 0; }
+.fp-doc-trashed .fp-doc-open { cursor: default; opacity: 0.8; grid-template-columns: minmax(0, 1fr); row-gap: 1px; padding-left: 10px; }
 .fp-doc-trashed .fp-btn { flex: none; margin-right: 2px; }
 .fp-doc-forever {
   flex: none;
@@ -380,14 +510,6 @@ kbd {
 }
 .fp-doc-forever:hover { color: var(--fp-danger); background: color-mix(in srgb, var(--fp-danger) 10%, transparent); }
 .fp-trash-foot { display: flex; justify-content: flex-end; padding: 6px 4px 2px; }
-.fp-sb-foot {
-  display: flex;
-  gap: 8px;
-  padding: 10px 12px;
-  padding-bottom: max(10px, env(safe-area-inset-bottom));
-  border-top: 1px solid var(--fp-border);
-}
-.fp-sb-import { flex: 1; justify-content: center; }
 .fp-scrim { position: fixed; inset: 0; z-index: 40; background: var(--fp-backdrop); }
 
 /* ---------- Buttons & inputs (shared with dialogs) ---------- */
@@ -553,6 +675,34 @@ textarea.fp-input { height: auto; padding: 8px 10px; }
 .fp-publish-kind:has(input:checked) { border-color: var(--fp-accent); background: var(--fp-selected); }
 .fp-publish-kind:has(input:focus-visible) { outline: 2px solid var(--fp-accent); outline-offset: 1px; }
 
+/* Move dialog (ui/move-dialog.ts): pick a new parent from the doc tree. */
+.fp-move-search { width: 100%; }
+.fp-move-list {
+  max-height: 50vh;
+  overflow-y: auto;
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+.fp-move-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 10px 6px calc(10px + min(var(--fp-depth, 0), 6) * 16px);
+  border-radius: 7px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.fp-move-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fp-move-path { flex: 1 1 0; min-width: 0; font-size: 12px; color: var(--fp-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fp-move-item .fp-badge { flex: none; margin-left: auto; }
+.fp-move-empty { padding: 14px 10px; text-align: center; font-size: 13.5px; color: var(--fp-muted); }
+.fp-move-item:hover { background: var(--fp-hover); }
+.fp-move-item-active,
+.fp-move-item-active:hover { background: var(--fp-selected); }
+.fp-move-item-current .fp-move-title { color: var(--fp-muted); }
+
 @keyframes fp-fade { from { opacity: 0; } }
 @keyframes fp-rise { from { opacity: 0; transform: translateY(6px); } }
 
@@ -628,6 +778,29 @@ textarea.fp-input { height: auto; padding: 8px 10px; }
 .fp-toast-action:hover,
 .fp-toast-close:hover { background: color-mix(in srgb, var(--fp-bg) 15%, transparent); }
 .fp-toast :focus-visible { outline-color: var(--fp-bg); }
+/* Warning / error toasts (e.g. persistent sync failure, ui/sync-toast.ts): tinted, readable in both themes. */
+.fp-toast-warn {
+  background: var(--fp-warn-bg);
+  color: var(--fp-warn-fg);
+  border: 1px solid color-mix(in srgb, var(--fp-warn-fg) 25%, transparent);
+}
+.fp-toast-error {
+  background: color-mix(in srgb, var(--fp-danger) 14%, var(--fp-bg));
+  color: var(--fp-danger);
+  border: 1px solid color-mix(in srgb, var(--fp-danger) 40%, transparent);
+}
+.fp-toast-warn .fp-toast-action,
+.fp-toast-error .fp-toast-action {
+  color: currentColor;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.fp-toast-warn .fp-toast-action:hover,
+.fp-toast-warn .fp-toast-close:hover,
+.fp-toast-error .fp-toast-action:hover,
+.fp-toast-error .fp-toast-close:hover { background: var(--fp-hover); }
+.fp-toast-warn :focus-visible,
+.fp-toast-error :focus-visible { outline-color: currentColor; }
 
 /* ---------- Command palette ---------- */
 .fp-palette-backdrop {
@@ -740,8 +913,8 @@ body.fp-drop-active .fp-drop-hint { display: flex; }
   .fp-toolbar-mount { overflow-x: auto; scrollbar-width: none; }
   .fp-toolbar-mount::-webkit-scrollbar { display: none; }
   .fp-toolbar-mount .fp-toolbar { flex-wrap: nowrap; justify-content: flex-start; width: max-content; }
-  .fp-status { padding: 3px 6px; }
-  .fp-status-label {
+  .fp-share-btn { padding: 0 8px; }
+  .fp-share-label {
     position: absolute;
     width: 1px;
     height: 1px;

@@ -49,12 +49,28 @@
             aria-expanded="true"
             aria-label="Toggle sidebar"
           >
-            <svg class="fp-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 4h14v12H3zM8 4v12" />
+            <svg class="fp-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2l0 -12" />
+              <path d="M9 4l0 16" />
             </svg>
           </button>
           <div class="fp-toolbar-mount" id="fp-toolbar"></div>
-          <div id="fp-status"></div>
+          <button
+            type="button"
+            class="fp-btn fp-btn-small fp-share-btn"
+            id="fp-share-btn"
+            aria-label="Share document"
+            title="Share or publish document"
+            hidden
+          >
+            <span class="fp-share-dot" aria-hidden="true"></span>
+            <svg class="fp-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 9h-1a2 2 0 0 0 -2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-8a2 2 0 0 0 -2 -2h-1" />
+              <path d="M12 14v-11" />
+              <path d="M9 6l3 -3l3 3" />
+            </svg>
+            <span class="fp-share-label">Share</span>
+          </button>
         </header>
         <div class="fp-scroll" id="fp-scroll">
           <p class="fp-linkdev-hint" id="fp-link-hint" hidden>
@@ -62,6 +78,7 @@
           </p>
           <article class="fp-page" id="fp-page" hidden>
             <h1 class="fp-print-title" id="fp-print-title" aria-hidden="true"></h1>
+            <nav class="fp-breadcrumbs" id="fp-breadcrumbs" aria-label="Document path" hidden></nav>
             <textarea class="fp-title" id="fp-title" rows="1" placeholder="Untitled" aria-label="Document title" spellcheck="true"></textarea>
             <div class="fp-editor" id="fp-editor"></div>
           </article>

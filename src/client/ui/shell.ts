@@ -11,15 +11,29 @@ export interface ToastAction {
 }
 
 export interface ToastOptions {
+  /** Optional deduplication key: replaces any existing visible toast with the same id in place. */
+  id?: string;
   action?: ToastAction;
-  /** ms before auto-dismiss (default 4000, 8000 with an action). */
+  /** ms before auto-dismiss (default 4000, 8000 with an action). Ignored when `persistent` is true. */
   timeout?: number;
+  /** When true, toast does not auto-dismiss and stays until user clicks close or handle.dismiss() is called. */
+  persistent?: boolean;
+  /** Visual variant (default "default"). Adds `fp-toast-warn` or `fp-toast-error` class when set. */
+  variant?: "default" | "warn" | "error";
+  /** Called ONLY when the user clicks the dismiss button (not when dismissed programmatically via handle.dismiss()). */
+  onDismiss?: () => void;
+}
+
+export interface ToastHandle {
+  dismiss(): void;
 }
 
 /** AppContext plus shell-level actions used by the sidebar and palette. */
 export interface Shell extends AppContext {
-  toast(message: string, opts?: ToastOptions): void;
-  newDoc(): Promise<void>;
+  toast(message: string, opts?: ToastOptions): ToastHandle;
+  newDoc(parentId?: string | null): Promise<void>;
+  moveDoc(id: string, parentId: string | null): boolean;
+  openMoveDialog(id: string): void;
   importMarkdown(files?: File[]): Promise<void>;
   exportDoc(id: string): Promise<void>;
   renameDoc(id: string, title: string): void;
@@ -37,6 +51,10 @@ export interface Shell extends AppContext {
   openPalette(): void;
   print(): void;
   readonly texts: DocTextCache;
+  /** Returns whether `id` is currently collapsed in the sidebar tree. */
+  isDocCollapsed(id: string): boolean;
+  /** Updates the collapsed state of `id` in the sidebar tree (persisted by the shell). */
+  setDocCollapsed(id: string, collapsed: boolean): void;
 }
 
 /* ---------------- DOM helpers ---------------- */
@@ -59,36 +77,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-/** 20x20 stroke icon from a path `d`. */
-export function svgIcon(d: string, size = 18): SVGSVGElement {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 20 20");
-  svg.setAttribute("width", String(size));
-  svg.setAttribute("height", String(size));
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.6");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("fp-icon");
-  const p = document.createElementNS(SVG_NS, "path");
-  p.setAttribute("d", d);
-  svg.append(p);
-  return svg;
-}
-
-export const ICON = {
-  plus: "M10 4v12M4 10h12",
-  sidebar: "M3 4h14v12H3zM8 4v12",
-  gear: "M15.92 8.17L18.04 8.37L18.04 11.63L15.92 11.83L15.48 12.89L16.83 14.53L14.53 16.83L12.89 15.48L11.83 15.92L11.63 18.04L8.37 18.04L8.17 15.92L7.11 15.48L5.47 16.83L3.17 14.53L4.52 12.89L4.08 11.83L1.96 11.63L1.96 8.37L4.08 8.17L4.52 7.11L3.17 5.47L5.47 3.17L7.11 4.52L8.17 4.08L8.37 1.96L11.63 1.96L11.83 4.08L12.89 4.52L14.53 3.17L16.83 5.47L15.48 7.11zM10 7.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z",
-  more: "M5 10h.01M10 10h.01M15 10h.01",
-  upload: "M10 14V4M6 8l4-4 4 4M4 16h12",
-  search: "M9 3a6 6 0 1 0 0 12A6 6 0 0 0 9 3zM13.5 13.5 17 17",
-  trash: "M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10",
-};
+export { ICON, svgIcon, type IconName, type IconPaths } from "./icons";
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iP(hone|[oa]d)/.test(navigator.platform);
 export const MOD = isMac ? "⌘" : "Ctrl+";
@@ -120,36 +109,105 @@ export function snippet(text: string, q: string, width = 80): string {
 
 /* ---------------- toasts ---------------- */
 
-export function createToaster(region: HTMLElement) {
-  return (message: string, opts: ToastOptions = {}) => {
-    const el = h("div", { class: "fp-toast" }, h("span", { text: message }));
+const MAX_TOASTS = 3;
+
+/**
+ * Returns a `toast(message, opts)` function rendering into `region`. Toasts auto-dismiss unless `persistent`;
+ * a toast with an `id` replaces any visible toast with the same id in place. At most 3 toasts are kept on
+ * screen: transient toasts are evicted before persistent ones.
+ */
+export function createToaster(region: HTMLElement): (message: string, opts?: ToastOptions) => ToastHandle {
+  /** Visible toasts with an id, for in-place replacement. */
+  const byId = new Map<string, HTMLElement>();
+  /** Immediate (no animation, no onDismiss) removal for every toast still in the region. */
+  const removers = new WeakMap<Element, () => void>();
+
+  const evict = (el: Element) => {
+    const remove = removers.get(el);
+    if (remove) remove();
+    else el.remove();
+  };
+
+  return (message: string, opts: ToastOptions = {}): ToastHandle => {
+    const persistent = opts.persistent === true;
+    const variant = opts.variant === "warn" ? " fp-toast-warn" : opts.variant === "error" ? " fp-toast-error" : "";
+    const el = h(
+      "div",
+      {
+        class: "fp-toast" + variant,
+        "data-toast-id": opts.id,
+        "data-persistent": persistent ? "true" : undefined,
+        role: persistent && variant ? "alert" : undefined,
+      },
+      h("span", { text: message }),
+    );
     let timer = 0;
-    const close = () => {
+    let closed = false;
+
+    const forget = () => {
+      closed = true;
       clearTimeout(timer);
+      if (opts.id !== undefined && byId.get(opts.id) === el) byId.delete(opts.id);
+    };
+    const close = (byUser: boolean) => {
+      if (closed) return;
+      forget();
       el.classList.add("fp-toast-out");
       setTimeout(() => el.remove(), 200);
+      if (byUser) opts.onDismiss?.();
     };
+    removers.set(el, () => {
+      forget();
+      el.remove();
+    });
+
     if (opts.action) {
       const { label, run } = opts.action;
       const btn = h("button", { type: "button", class: "fp-toast-action", text: label });
       btn.addEventListener("click", () => {
-        close();
+        if (!persistent) close(false);
         run();
       });
       el.append(btn);
     }
     const dismiss = h("button", { type: "button", class: "fp-toast-close", "aria-label": "Dismiss", text: "×" });
-    dismiss.addEventListener("click", close);
+    dismiss.addEventListener("click", () => close(true));
     el.append(dismiss);
-    region.append(el);
-    // Keep at most 3 toasts on screen.
-    while (region.children.length > 3) region.firstElementChild?.remove();
-    const ms = opts.timeout ?? (opts.action ? 8000 : 4000);
-    const arm = () => (timer = window.setTimeout(close, ms));
-    el.addEventListener("mouseenter", () => clearTimeout(timer));
-    el.addEventListener("mouseleave", arm);
-    el.addEventListener("focusin", () => clearTimeout(timer));
-    arm();
+
+    const prev = opts.id !== undefined ? byId.get(opts.id) : undefined;
+    if (prev && prev.parentNode === region) {
+      prev.replaceWith(el);
+      evict(prev); // already detached; just clears its timer and bookkeeping
+    } else {
+      region.append(el);
+    }
+    if (opts.id !== undefined) byId.set(opts.id, el);
+
+    // Keep at most MAX_TOASTS on screen: drop toasts already fading out, then the oldest transient toast,
+    // and only then the oldest persistent one.
+    while (region.children.length > MAX_TOASTS) {
+      const kids = Array.from(region.children);
+      const victim =
+        kids.find((c) => c !== el && c.classList.contains("fp-toast-out")) ??
+        kids.find((c) => c !== el && c.getAttribute("data-persistent") !== "true") ??
+        kids.find((c) => c !== el);
+      if (!victim) break;
+      evict(victim);
+    }
+
+    if (!persistent) {
+      const ms = opts.timeout ?? (opts.action ? 8000 : 4000);
+      const arm = () => {
+        clearTimeout(timer);
+        if (!closed) timer = window.setTimeout(() => close(false), ms);
+      };
+      el.addEventListener("mouseenter", () => clearTimeout(timer));
+      el.addEventListener("mouseleave", arm);
+      el.addEventListener("focusin", () => clearTimeout(timer));
+      arm();
+    }
+
+    return { dismiss: () => close(false) };
   };
 }
 

@@ -160,4 +160,45 @@ describe("buildBackupZip", () => {
       db.close();
     }
   });
+
+  it("exports nested docs under <ancestor>/ folders; root docs and trash/ are unchanged", async () => {
+    const db = await FoxpadDB.open(`zip-nested-${Math.random()}`);
+    const vault = await Vault.open(db, { initDocFromMarkdown: (y, md) => markdownIntoYDoc(md, y) });
+    try {
+      await vault.createDoc({ title: "Notes", markdown: "notes\n" });
+      const projects = await vault.createDoc({ title: "Projects", markdown: "projects\n" });
+      const spec = await vault.createDoc({ title: "Spec", markdown: "spec\n", parentId: projects });
+      await vault.createDoc({ title: "API", markdown: "api\n", parentId: spec });
+      await vault.createDoc({ title: "spec", markdown: "spec two\n", parentId: projects });
+      await vault.createDoc({ title: "a/b", markdown: "slash\n", parentId: spec });
+      // A child of a trashed parent is exported under the nearest live ancestor; the trashed parent under trash/.
+      const old = await vault.createDoc({ title: "Old", markdown: "old\n", parentId: projects });
+      await vault.createDoc({ title: "Kept", markdown: "kept\n", parentId: old });
+      vault.deleteDoc(old);
+      const zip = await buildBackupZip({ vault, docMarkdown: async (id) => yDocToMarkdown(await vault.openDoc(id)) });
+      const entries = readZip(zip);
+      expect(entries.map((e) => e.name.toLowerCase()).sort()).toEqual([
+        "notes.md",
+        "projects.md",
+        "projects/kept.md",
+        "projects/spec (2).md",
+        "projects/spec.md",
+        "projects/spec/a-b.md",
+        "projects/spec/api.md",
+        "trash/old.md",
+      ]);
+      const text = (n: string) => new TextDecoder().decode(entries.find((e) => e.name === n)!.data);
+      expect(text("Notes.md")).toBe("notes\n");
+      expect(text("Projects.md")).toBe("projects\n");
+      expect(text("Projects/Spec/API.md")).toBe("api\n");
+      expect(text("Projects/Spec/a-b.md")).toBe("slash\n");
+      expect(text("Projects/Kept.md")).toBe("kept\n");
+      expect(text("trash/Old.md")).toBe("old\n");
+      const specs = entries.filter((e) => /^Projects\/spec( \(2\))?\.md$/i.test(e.name)).map((e) => new TextDecoder().decode(e.data));
+      expect(specs.sort()).toEqual(["spec\n", "spec two\n"]);
+    } finally {
+      await vault.close({ discard: true });
+      db.close();
+    }
+  });
 });

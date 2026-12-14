@@ -14,6 +14,7 @@ import { markdownIntoYDoc, pickMarkdownFiles, splitTitleFromMarkdown } from "../
 import { createZip, downloadBlob } from "../io/zip";
 import { publishDoc, publishedUrl, unpublishDoc } from "../io/publish";
 import { choiceDialog, confirmDialog, h, openDialog, type DialogHandle } from "./dialog";
+import { ancestorPath } from "./doc-tree";
 import { version as APP_VERSION } from "../../../package.json";
 
 type SyncStatus = NonNullable<AppContext["sync"]>["status"];
@@ -519,8 +520,15 @@ export async function buildBackupZip(app: Pick<AppContext, "vault" | "docMarkdow
   const used = new Set<string>();
   const files: { name: string; data: string; date: Date }[] = [];
   const docs = app.vault.listDocs({ includeDeleted: true });
+  const activeDocs = docs.filter((d) => d.deletedAt === null);
   for (const meta of docs) {
-    const dir = meta.deletedAt !== null ? "trash/" : "";
+    // Nested docs go under folders named after their active ancestors (the parent itself is still <Parent>.md).
+    const dir =
+      meta.deletedAt !== null
+        ? "trash/"
+        : ancestorPath(meta.id, activeDocs, docs)
+            .map((t) => `${safeName(t)}/`)
+            .join("");
     const base = safeName(meta.title);
     let name = `${dir}${base}.md`;
     for (let n = 2; used.has(name.toLowerCase()); n++) name = `${dir}${base} (${n}).md`;

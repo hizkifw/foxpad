@@ -64,6 +64,8 @@ export interface DocMeta {
   createdAt: number;
   updatedAt: number;
   deletedAt: number | null;
+  /** Parent document id, or null for root-level documents. */
+  parentId: string | null;
   publishedSlug?: string;
   publishKind?: "public" | "private";
   manageToken?: string;
@@ -293,13 +295,22 @@ export class Vault {
     return readMeta(id, this.docsMap.get(id));
   }
 
-  async createDoc(init: { title?: string; markdown?: string } = {}): Promise<string> {
+  /**
+   * Creates a doc. `parentId` nests it under an existing, non-trashed doc; a missing or trashed parent falls back to
+   * the root (null).
+   */
+  async createDoc(init: { title?: string; markdown?: string; parentId?: string | null } = {}): Promise<string> {
     this.assertOpen();
     if (init.markdown !== undefined && !this.opts.initDocFromMarkdown) {
       throw new Error("Vault.createDoc({markdown}) requires Vault.open(db, { initDocFromMarkdown })");
     }
     const id = crypto.randomUUID();
     const now = Date.now();
+    let parentId: string | null = null;
+    if (typeof init.parentId === "string" && init.parentId) {
+      const parent = this.getMeta(init.parentId);
+      if (parent && parent.deletedAt === null) parentId = init.parentId;
+    }
     this.lastMetaBump.set(id, now);
     this.catalog.transact(() => {
       const m = new Y.Map<unknown>();
@@ -308,6 +319,7 @@ export class Vault {
       m.set("createdAt", now);
       m.set("updatedAt", now);
       m.set("deletedAt", null);
+      m.set("parentId", parentId);
       this.docsMap.set(id, m);
     });
     if (init.markdown !== undefined && init.markdown !== "") {
@@ -341,6 +353,41 @@ export class Vault {
     this.updateMeta(id, { deletedAt: null, updatedAt: Date.now() });
   }
 
+  /**
+   * True if `ancestorId` is a strict ancestor of `docId` through stored `parentId` links (trashed docs included).
+   * Guarded against cycles that concurrent moves on different devices can create in the CRDT.
+   */
+  isAncestor(ancestorId: string, docId: string): boolean {
+    const visited = new Set<string>([docId]);
+    let cur = this.getMeta(docId)?.parentId ?? null;
+    while (cur !== null && !visited.has(cur)) {
+      if (cur === ancestorId) return true;
+      visited.add(cur);
+      cur = this.getMeta(cur)?.parentId ?? null;
+    }
+    return false;
+  }
+
+  /**
+   * Moves a live doc under `parentId` (null = root). Returns false (and changes nothing) if the doc or target is
+   * missing or trashed, or if the move would make a doc its own ancestor. Doesn't touch updatedAt.
+   */
+  moveDoc(id: string, parentId: string | null): boolean {
+    this.assertOpen();
+    const meta = this.getMeta(id);
+    if (!meta || meta.deletedAt !== null) return false;
+    const nextParent = parentId || null;
+    if (nextParent !== null) {
+      if (nextParent === id) return false;
+      const target = this.getMeta(nextParent);
+      if (!target || target.deletedAt !== null) return false;
+      if (this.isAncestor(id, nextParent)) return false;
+    }
+    if (meta.parentId === nextParent) return true;
+    this.updateMeta(id, { parentId: nextParent });
+    return true;
+  }
+
   allDocIds(): string[] {
     return [CATALOG_ID, ...this.docsMap.keys()];
   }
@@ -361,13 +408,39 @@ export class Vault {
    * through the catalog CRDT; every tab/device then drops the doc (see header). Leader/solo: resolves once the stored
    * state and outbox records are gone. Follower: resolves right away (the leader does the storage work).
    * Also used to drop the untouched first-run Welcome doc before merging into another vault.
+   * Direct children of the purged doc are reparented (in the same transaction) to its nearest live ancestor, or root.
    */
   async purgeDoc(id: string): Promise<void> {
     this.assertOpen();
     if (id === CATALOG_ID) return;
-    if (this.docsMap.has(id)) this.catalog.transact(() => this.docsMap.delete(id));
-    else if (!this.purged.has(id)) this.onDocKeyDeleted(id, true); // no catalog entry: still clean up local state
+    if (this.docsMap.has(id)) {
+      this.catalog.transact(() => {
+        const liveParent = this.nearestLiveAncestor(id);
+        this.docsMap.forEach((childMap, childId) => {
+          if (childId !== id && childMap instanceof Y.Map && childMap.get("parentId") === id) {
+            childMap.set("parentId", liveParent);
+          }
+        });
+        this.docsMap.delete(id);
+      });
+    } else if (!this.purged.has(id)) {
+      this.onDocKeyDeleted(id, true); // no catalog entry: still clean up local state
+    }
     await this.purgeDone.get(id);
+  }
+
+  /** Closest strict ancestor of `id` that isn't trashed (null if none), skipping cycles. */
+  private nearestLiveAncestor(id: string): string | null {
+    const visited = new Set<string>([id]);
+    let cur = this.getMeta(id)?.parentId ?? null;
+    while (cur !== null && !visited.has(cur)) {
+      visited.add(cur);
+      const meta = this.getMeta(cur);
+      if (!meta) return null;
+      if (meta.deletedAt === null) return cur;
+      cur = meta.parentId;
+    }
+    return null;
   }
 
   /** True if `id` was purged (by any device, as far as this device knows). */
@@ -804,12 +877,15 @@ function readMeta(id: string, m: unknown): DocMeta | undefined {
   const createdAt = num(m.get("createdAt"), 0);
   const title = m.get("title");
   const deletedAt = m.get("deletedAt");
+  // Docs created before nesting existed have no parentId key: they read as root docs.
+  const rawParent = m.get("parentId");
   const meta: DocMeta = {
     id,
     title: typeof title === "string" && title.trim() ? title : DEFAULT_TITLE,
     createdAt,
     updatedAt: num(m.get("updatedAt"), createdAt),
     deletedAt: typeof deletedAt === "number" ? deletedAt : null,
+    parentId: typeof rawParent === "string" && rawParent ? rawParent : null,
   };
   for (const k of OPTIONAL_KEYS) {
     const v = m.get(k);

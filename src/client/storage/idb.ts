@@ -12,6 +12,8 @@ export interface MetaRecord {
   vimMode?: boolean;
   activeDocId?: string;
   sidebarCollapsed?: boolean;
+  /** Doc ids collapsed in the sidebar tree (device-local UI preference). */
+  collapsedDocIds?: string[];
   /** Vault key used before the last pairing (Settings → Sync can switch back to it). */
   previousVaultKey?: string;
   /** Doc id of the Welcome doc created on first run (dropped on pairing if never edited). */

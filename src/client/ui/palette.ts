@@ -5,6 +5,7 @@
  * Class names: fp-palette-backdrop, fp-palette, fp-palette-input, fp-palette-list, fp-palette-item,
  * fp-palette-item-active, fp-palette-kind, fp-palette-title, fp-palette-sub, fp-palette-hint, fp-palette-empty.
  */
+import { ancestorPath } from "./doc-tree";
 import { h, snippet, type Shell } from "./shell";
 
 export interface PaletteCommand {
@@ -154,15 +155,20 @@ export function createPalette(shell: Shell): PaletteHandle {
       const q = input.value.trim().toLowerCase();
       const out: Item[] = [];
       const activeId = shell.activeDocId();
-      for (const d of shell.vault.listDocs()) {
+      const activeDocs = shell.vault.listDocs();
+      const allDocs = shell.vault.listDocs({ includeDeleted: true });
+      for (const d of activeDocs) {
         const text = texts?.get(d.id) ?? shell.texts.peek(d.id) ?? "";
         const ts = fuzzyScore(q, d.title);
         const inBody = q.length >= 2 && text.toLowerCase().includes(q);
         if (ts < 0 && !inBody) continue;
+        const path = ancestorPath(d.id, activeDocs, allDocs);
+        const snip = text ? snippet(text, inBody && ts < 0 ? q : "", 90) : "";
+        const crumbs = path.join(" / ");
         out.push({
           kind: "Doc",
           title: d.title || "Untitled",
-          sub: text ? snippet(text, inBody && ts < 0 ? q : "", 90) : undefined,
+          sub: path.length && snip ? `${crumbs} · ${snip}` : path.length ? crumbs : snip || undefined,
           score: (ts >= 0 ? ts + 50 : 10) + (q ? 0 : d.id === activeId ? -1 : 0),
           run: () => shell.openDoc(d.id),
         });

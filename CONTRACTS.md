@@ -161,7 +161,7 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
   `lastSeenSeq` and outbox are kept, so a restart resumes exactly where it stopped.
 - `AppContext.setSyncEnabled?(on)`: the leader persists the flag and starts/stops its `SyncClient` at runtime; a follower
   sends `{ t: "meta", patch: { syncEnabled } }` and replays the request if it is promoted before a leader handled it.
-  Status `"local"` (relayed to followers as usual) means sync is off; `#fp-status[data-sync]` carries the exact status.
+  Status `"local"` (relayed to followers as usual) means sync is off; `<html data-sync>` carries the exact status.
 - A local-only device that never synced drops its (redundant) outbox at leader boot; the first sync full-pushes anyway.
 - Pairing only keeps `previousVaultKey` (switch back) if the current vault ever reached the relay.
 
@@ -195,3 +195,38 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
   precached by the SW. No worker/wasm/blob:.
 - `ui/link-hint.ts`: `#fp-link-hint` shown only while sync is off, never synced, and the vault is empty or holds only
   the untouched Welcome doc.
+
+## Nested docs (doc tree) and top-bar polish
+
+- `DocMeta.parentId: string | null` (stored in the catalog; docs created before nesting have no key and read as
+  root). `Vault.createDoc({ title?, markdown?, parentId? })` — a missing or trashed parent falls back to root.
+  `Vault.moveDoc(id, parentId | null): boolean` — false (no change) if the doc/target is missing or trashed, or the
+  move would make a doc its own ancestor; doesn't touch `updatedAt`. `Vault.isAncestor(ancestorId, docId)` follows
+  stored links (trashed docs included, cycle-safe). Trashing a doc never rewrites links: its active children show
+  under the nearest active ancestor and restoring it restores the nesting. `purgeDoc(id)` reparents direct children
+  to the purged doc's nearest live ancestor (or root) in the same catalog transaction.
+- `ui/doc-tree.ts` (pure, no DOM): `buildDocTree(docs, allDocs?) → DocTreeNode[]` (`{ doc, children, depth }`,
+  siblings in `listDocs` order), `effectiveParentId(id, docs, allDocs?)`, `ancestorPath(id, …) → titles`,
+  `ancestorIds(id, …) → ids` (root first, excluding `id`). Pass `listDocs()` as `docs` and
+  `listDocs({ includeDeleted: true })` as `allDocs`. Dangling parents resolve to root; CRDT cycles among active docs
+  are broken by promoting the member with the smallest id, so every device converges to the same tree.
+- `MetaRecord.collapsedDocIds?: string[]` — device-local collapsed tree nodes. The shell owns it:
+  `Shell.isDocCollapsed(id)`, `Shell.setDocCollapsed(id, collapsed)`; purged ids are pruned; opening a doc,
+  creating a sub-note or moving a doc into a parent expands the ancestors involved.
+- Shell: `newDoc(parentId?)`, `moveDoc(id, parentId | null): boolean` (toasts the result), `openMoveDialog(id)`
+  (`ui/move-dialog.ts`: filterable destination list). `deleteDoc` keeps sub-notes (they move up a level visually)
+  and says so in the toast; Undo restores the doc and with it the subtree. Palette: “New sub-note”, “Move document…”.
+- Sidebar: `ul.fp-doclist[role=tree] > li.fp-tree-item > div.fp-doc` (+ `ul.fp-tree-children`), indented with
+  `--fp-depth`, chevron `.fp-doc-toggle[data-expanded]`, row actions `.fp-doc-actions` (`.fp-doc-add`,
+  `.fp-doc-more`; hidden with opacity only, never `display: none`), drag & drop onto rows or `.fp-sb-root-drop`.
+  Import is a compact icon button (`.fp-sb-import`) next to New document (`.fp-sb-new-row`); there is no sidebar footer.
+- Editor breadcrumbs: `nav#fp-breadcrumbs.fp-breadcrumbs` above the title, ancestor buttons (`.fp-breadcrumb-btn`)
+  for nested docs only; hidden in print.
+- Top bar: `#fp-status` is gone. Right side holds `button#fp-share-btn.fp-share-btn` (shown while a doc is open,
+  opens the publish dialog; `data-published="public" | "private"` adds a status dot and a descriptive label).
+  The exact sync status lives on `document.documentElement.dataset.sync`.
+- `ui/sync-toast.ts`: `installSyncErrorToast(sync, { toast, openSettings, offlineDelayMs?, isOnline? }) → cleanup`.
+  Persistent toast (id `sync-error`) while sync is on and failing: `"error"` at once (variant `error`), `"offline"`
+  after a 3 s grace period (variant `warn`); cleared on `"synced"` / `"local"`. A user dismissal holds until the
+  failure escalates or sync recovers and fails again. Toasts gained `persistent`, `variant` (`fp-toast-warn` /
+  `fp-toast-error`) and `onDismiss` (`ToastOptions`), and return a `ToastHandle`.

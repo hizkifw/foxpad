@@ -271,7 +271,6 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
   font-size: 14px;
   cursor: pointer;
 }
-.fp-tb-btn-text { font-family: Georgia, "Times New Roman", serif; font-size: 15px; }
 .fp-tb-btn:hover:not(:disabled) { background: var(--fp-code-bg); }
 .fp-tb-btn:focus-visible { outline: 2px solid var(--fp-accent); outline-offset: -2px; }
 .fp-tb-btn:disabled { opacity: 0.35; cursor: default; }

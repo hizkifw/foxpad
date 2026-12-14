@@ -31,7 +31,10 @@ import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type Vaul
 import { choiceDialog, confirmDialog } from "./ui/dialog";
 import { createPalette, registerCommand } from "./ui/palette";
 import { DocTextCache, MOD, createToaster, isMac, type Shell } from "./ui/shell";
-import { createSidebar, createSyncStatus } from "./ui/sidebar";
+import { createSidebar } from "./ui/sidebar";
+import { ancestorIds } from "./ui/doc-tree";
+import { openMoveDialog } from "./ui/move-dialog";
+import { installSyncErrorToast } from "./ui/sync-toast";
 import { installLinkHint } from "./ui/link-hint";
 import { WELCOME_MD, WELCOME_TITLE, isUntouchedWelcome } from "./welcome";
 
@@ -221,6 +224,11 @@ async function boot(
     tabs: channel ? vaultTabLink(channel) : undefined,
   });
   const syncStatus = new StatusHub();
+  // The exact sync status stays observable (debugging, E2E tests) without a visible pill in the top bar.
+  root.dataset.sync = syncStatus.status;
+  syncStatus.onStatus((s) => {
+    root.dataset.sync = s;
+  });
   let sync: SyncClient | null = null;
   let stopped = false;
 
@@ -376,6 +384,8 @@ async function boot(
   const vimStatusEl = $("fp-vim-status");
   const emptyEl = $("fp-empty");
   const emptyText = $("fp-empty-text");
+  const shareBtn = $<HTMLButtonElement>("fp-share-btn");
+  const breadcrumbsEl = $("fp-breadcrumbs");
 
   const VIM_MODE_LABEL: Record<VimMode, string> = {
     normal: "Normal",
@@ -466,6 +476,84 @@ async function boot(
     emptyEl.hidden = false;
     emptyText.textContent = text;
     document.title = "Foxpad";
+    syncShareButton();
+    renderBreadcrumbs();
+  }
+
+  /** Top-bar Share button: shown while a doc is open; a dot marks a published doc (public / private link). */
+  function syncShareButton(): void {
+    if (!current) {
+      shareBtn.hidden = true;
+      delete shareBtn.dataset.published;
+      return;
+    }
+    const m = vault.getMeta(current.id);
+    shareBtn.hidden = false;
+    if (m?.publishedSlug && m.publishKind) {
+      shareBtn.dataset.published = m.publishKind;
+      const desc = m.publishKind === "public" ? "Shared as public page — manage sharing" : "Shared via private link — manage sharing";
+      shareBtn.title = desc;
+      shareBtn.setAttribute("aria-label", desc);
+    } else {
+      delete shareBtn.dataset.published;
+      shareBtn.title = "Share or publish document";
+      shareBtn.setAttribute("aria-label", "Share document");
+    }
+  }
+  shareBtn.addEventListener("click", () => {
+    if (current) shell.openPublish(current.id);
+  });
+
+  /** Path of ancestors above the title of a nested doc (hidden for root docs). */
+  function renderBreadcrumbs(): void {
+    if (!current) {
+      breadcrumbsEl.hidden = true;
+      breadcrumbsEl.replaceChildren();
+      return;
+    }
+    const activeDocs = vault.listDocs();
+    const allDocs = vault.listDocs({ includeDeleted: true });
+    const ids = ancestorIds(current.id, activeDocs, allDocs);
+    if (ids.length === 0) {
+      breadcrumbsEl.hidden = true;
+      breadcrumbsEl.replaceChildren();
+      return;
+    }
+    breadcrumbsEl.hidden = false;
+    const parts: HTMLElement[] = [];
+    ids.forEach((ancId, i) => {
+      if (i > 0) {
+        const sep = document.createElement("span");
+        sep.className = "fp-breadcrumb-sep";
+        sep.setAttribute("aria-hidden", "true");
+        sep.textContent = "/";
+        parts.push(sep);
+      }
+      const title = vault.getMeta(ancId)?.title || UNTITLED;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "fp-breadcrumb-btn";
+      btn.textContent = title;
+      btn.title = title;
+      btn.addEventListener("click", () => void openDoc(ancId, false));
+      parts.push(btn);
+    });
+    breadcrumbsEl.replaceChildren(...parts);
+  }
+
+  /* ---------- collapsed tree nodes (device-local) ---------- */
+  const collapsedDocs = new Set<string>(meta.collapsedDocIds ?? []);
+  function persistCollapsed(): void {
+    for (const id of collapsedDocs) if (!vault.getMeta(id)) collapsedDocs.delete(id);
+    writeMeta({ collapsedDocIds: collapsedDocs.size ? [...collapsedDocs] : undefined });
+  }
+  /** Expands every collapsed ancestor of `id`, so the doc is visible in the sidebar tree. */
+  function expandAncestors(id: string): void {
+    let changed = false;
+    for (const anc of ancestorIds(id, vault.listDocs(), vault.listDocs({ includeDeleted: true }))) {
+      if (collapsedDocs.delete(anc)) changed = true;
+    }
+    if (changed) persistCollapsed();
   }
 
   function closeCurrent(): void {
@@ -478,6 +566,8 @@ async function boot(
     release(id);
     renderVimStatus(null);
     toolbar.update();
+    syncShareButton();
+    renderBreadcrumbs();
   }
 
   async function doOpen(id: string, focus: boolean): Promise<void> {
@@ -507,6 +597,9 @@ async function boot(
     if (t === UNTITLED || t === derivedTitle()) autoTitles.set(id, t);
     scroller.scrollTop = 0;
     toolbar.update();
+    syncShareButton();
+    renderBreadcrumbs();
+    expandAncestors(id);
     sidebar?.render();
     writeMeta({ activeDocId: id });
     if (focus) editor.focus();
@@ -675,6 +768,7 @@ async function boot(
   // A purged doc (here, in another tab or on another device) disappears at once: close it without saving.
   vault.onDocPurged((id) => {
     autoTitles.delete(id);
+    if (collapsedDocs.delete(id)) persistCollapsed();
     if (current?.id !== id) return;
     clearTimeout(titleTimer);
     titleDirty = false;
@@ -720,11 +814,32 @@ async function boot(
       writeMeta({ vimMode: on });
     },
     toast,
-    async newDoc() {
-      const id = await vault.createDoc();
+    async newDoc(parentId) {
+      const targetParent = parentId ?? null;
+      const id = await vault.createDoc(targetParent ? { parentId: targetParent } : undefined);
+      if (targetParent && collapsedDocs.delete(targetParent)) persistCollapsed();
       autoTitles.set(id, UNTITLED);
       await openDoc(id, true);
       if (mobile.matches) toggleSidebar(false);
+    },
+    moveDoc(id, parentId) {
+      const meta = vault.getMeta(id);
+      const ok = vault.moveDoc(id, parentId);
+      if (!ok) return false;
+      if (parentId && collapsedDocs.delete(parentId)) persistCollapsed();
+      renderBreadcrumbs();
+      sidebar?.render();
+      const what = quoted(meta?.title ?? UNTITLED);
+      toast(parentId ? `Moved ${what} into ${quoted(vault.getMeta(parentId)?.title ?? UNTITLED)}.` : `Moved ${what} to top level.`);
+      return true;
+    },
+    openMoveDialog: (id) => openMoveDialog(shell, id),
+    isDocCollapsed: (id) => collapsedDocs.has(id),
+    setDocCollapsed(id, isCollapsed) {
+      if (isCollapsed) collapsedDocs.add(id);
+      else collapsedDocs.delete(id);
+      persistCollapsed();
+      sidebar?.render();
     },
     async importMarkdown(files) {
       files ??= await pickMarkdownFiles();
@@ -780,8 +895,9 @@ async function boot(
           unpublish = choice === "yes";
         }
         if (stopped) return;
+        const hasChildren = vault.listDocs().some((d) => d.parentId === id);
         vault.deleteDoc(id);
-        toast(`Moved “${title}” to trash.`, {
+        toast(hasChildren ? `Moved “${title}” to trash. Its sub-notes were kept.` : `Moved “${title}” to trash.`, {
           action: {
             label: "Undo",
             run: () => {
@@ -859,7 +975,7 @@ async function boot(
 
   const palette = createPalette(shell);
   sidebar = createSidebar(sidebarEl, shell);
-  createSyncStatus($("fp-status"), syncStatus);
+  installSyncErrorToast(syncStatus, { toast, openSettings: () => shell.openSettings() });
   syncSidebar();
   $("fp-empty-new").addEventListener("click", () => void shell.newDoc());
 
@@ -874,7 +990,9 @@ async function boot(
   registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });
   registerCommand({ id: "export-all", title: "Export all (.zip)…", keywords: "backup download documents", run: () => shell.openSettings() });
   registerCommand({ id: "print", title: "Print / Save PDF", keywords: "pdf", run: () => shell.print() });
-  registerCommand({ id: "publish", title: "Publish…", keywords: "share link current", when: hasDoc, run: () => shell.openPublish(current!.id) });
+  registerCommand({ id: "publish", title: "Publish…", keywords: "share publish link current", when: hasDoc, run: () => shell.openPublish(current!.id) });
+  registerCommand({ id: "new-sub", title: "New sub-note", keywords: "child nested create add inside", when: hasDoc, run: () => shell.newDoc(current!.id) });
+  registerCommand({ id: "move", title: "Move document…", keywords: "nest parent folder tree hierarchy organize", when: hasDoc, run: () => shell.openMoveDialog(current!.id) });
   registerCommand({ id: "rename", title: "Rename document", keywords: "title current", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
   registerCommand({ id: "delete", title: "Move to trash", keywords: "delete remove current", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
   registerCommand({ id: "empty-trash", title: "Empty trash…", keywords: "delete forever permanently purge", when: () => trashedDocs().length > 0, run: () => void shell.emptyTrash() });
@@ -886,6 +1004,8 @@ async function boot(
   /* ---------- catalog changes (local + remote) ---------- */
   vault.onCatalogChange(() => {
     if (!booted) return;
+    syncShareButton();
+    renderBreadcrumbs();
     if (current) {
       const m = vault.getMeta(current.id);
       if (!m || m.deletedAt !== null) return openFallback();

@@ -474,6 +474,180 @@ describe("Vault", () => {
   });
 });
 
+/* ---------------- nesting (parentId) ---------------- */
+
+describe("Vault doc hierarchy", () => {
+  it("parentId defaults to null, persists across reopen, and legacy entries without the key read as root", async () => {
+    const name = `tree-persist-${Math.random()}`;
+    const v = await openVault(await freshDb(name));
+    const root = await v.createDoc({ title: "Root" });
+    const child = await v.createDoc({ title: "Child", parentId: root });
+    expect(v.getMeta(root)?.parentId).toBeNull();
+    expect(v.getMeta(child)?.parentId).toBe(root);
+    // A catalog entry written before nesting existed (no parentId key).
+    v.catalog.transact(() => {
+      const m = new Y.Map<unknown>();
+      m.set("id", "legacy");
+      m.set("title", "Legacy");
+      m.set("createdAt", 1);
+      m.set("updatedAt", 1);
+      m.set("deletedAt", null);
+      v.catalog.getMap("docs").set("legacy", m);
+    });
+    expect(v.getMeta("legacy")?.parentId).toBeNull();
+    await v.flush();
+    const { vault: v2 } = await reopen(name);
+    expect(v2.getMeta(root)?.parentId).toBeNull();
+    expect(v2.getMeta(child)?.parentId).toBe(root);
+    expect(v2.getMeta("legacy")).toMatchObject({ title: "Legacy", parentId: null });
+  });
+
+  it("createDoc({ parentId }) only nests under an existing, non-trashed parent", async () => {
+    const v = await openVault(await freshDb());
+    const parent = await v.createDoc({ title: "Parent" });
+    const trashed = await v.createDoc({ title: "Trashed" });
+    v.deleteDoc(trashed);
+    expect(v.getMeta(await v.createDoc({ parentId: parent }))?.parentId).toBe(parent);
+    expect(v.getMeta(await v.createDoc({ parentId: trashed }))?.parentId).toBeNull();
+    expect(v.getMeta(await v.createDoc({ parentId: "missing" }))?.parentId).toBeNull();
+    expect(v.getMeta(await v.createDoc({ parentId: "" }))?.parentId).toBeNull();
+    expect(v.getMeta(await v.createDoc({ parentId: null }))?.parentId).toBeNull();
+  });
+
+  it("moveDoc nests, un-nests, no-ops, and rejects invalid targets and cycles without touching updatedAt", async () => {
+    const v = await openVault(await freshDb());
+    const a = await v.createDoc({ title: "A" });
+    const b = await v.createDoc({ title: "B" });
+    const c = await v.createDoc({ title: "C" });
+    const gone = await v.createDoc({ title: "Gone" });
+    v.deleteDoc(gone);
+    const before = v.getMeta(b)!.updatedAt;
+
+    expect(v.moveDoc(b, a)).toBe(true);
+    expect(v.getMeta(b)?.parentId).toBe(a);
+    expect(v.getMeta(b)?.updatedAt).toBe(before);
+    expect(v.moveDoc(b, a)).toBe(true); // already there
+    expect(v.getMeta(b)?.parentId).toBe(a);
+
+    expect(v.moveDoc(c, b)).toBe(true); // A > B > C
+    expect(v.moveDoc(a, a)).toBe(false); // self
+    expect(v.moveDoc(a, b)).toBe(false); // direct child
+    expect(v.moveDoc(a, c)).toBe(false); // grandchild
+    expect(v.moveDoc(a, gone)).toBe(false); // trashed target
+    expect(v.moveDoc(a, "missing")).toBe(false); // missing target
+    expect(v.moveDoc("missing", a)).toBe(false); // missing doc
+    expect(v.moveDoc(gone, a)).toBe(false); // trashed doc
+    expect(v.getMeta(a)?.parentId).toBeNull();
+    expect(v.getMeta(gone)?.parentId).toBeNull();
+
+    expect(v.moveDoc(c, null)).toBe(true);
+    expect(v.getMeta(c)?.parentId).toBeNull();
+    expect(v.moveDoc(b, "")).toBe(true); // "" = root
+    expect(v.getMeta(b)?.parentId).toBeNull();
+    expect(v.getMeta(b)?.updatedAt).toBe(before);
+  });
+
+  it("isAncestor follows parent links and terminates on a CRDT-injected cycle", async () => {
+    const v = await openVault(await freshDb());
+    const a = await v.createDoc({ title: "A" });
+    const b = await v.createDoc({ title: "B", parentId: a });
+    const c = await v.createDoc({ title: "C", parentId: b });
+    const other = await v.createDoc({ title: "Other" });
+    expect(v.isAncestor(a, c)).toBe(true);
+    expect(v.isAncestor(b, c)).toBe(true);
+    expect(v.isAncestor(c, a)).toBe(false);
+    expect(v.isAncestor(a, a)).toBe(false);
+    expect(v.isAncestor(other, c)).toBe(false);
+    expect(v.isAncestor(a, "missing")).toBe(false);
+
+    // Concurrent moves can produce A > B > C > A; updateMeta bypasses moveDoc's guard.
+    v.updateMeta(a, { parentId: c });
+    expect(v.isAncestor(a, c)).toBe(true);
+    expect(v.isAncestor(c, a)).toBe(true);
+    expect(v.isAncestor(other, a)).toBe(false);
+    expect(v.isAncestor(a, a)).toBe(false);
+    expect(v.moveDoc(a, b)).toBe(false);
+  });
+
+  it("purgeDoc reparents direct children to the nearest live ancestor (or root)", async () => {
+    const v = await openVault(await freshDb());
+    const top = await v.createDoc({ title: "Top" });
+    const mid = await v.createDoc({ title: "Mid", parentId: top });
+    const leaf1 = await v.createDoc({ title: "Leaf1", parentId: mid });
+    const leaf2 = await v.createDoc({ title: "Leaf2", parentId: mid });
+    const deep = await v.createDoc({ title: "Deep", parentId: leaf1 });
+
+    await v.purgeDoc(mid);
+    expect(v.getMeta(leaf1)?.parentId).toBe(top);
+    expect(v.getMeta(leaf2)?.parentId).toBe(top);
+    expect(v.getMeta(deep)?.parentId).toBe(leaf1); // grandchildren keep their parent
+
+    // Trashed ancestors are skipped: purging Leaf1 under trashed Top sends Deep to the root.
+    v.deleteDoc(top);
+    await v.purgeDoc(leaf1);
+    expect(v.getMeta(deep)?.parentId).toBeNull();
+    expect(v.getMeta(leaf2)?.parentId).toBe(top); // trashing never rewrites links
+
+    // Trashed children of a purged doc are reparented too (so a restore doesn't point at a purged id).
+    const p = await v.createDoc({ title: "P" });
+    const q = await v.createDoc({ title: "Q", parentId: p });
+    v.deleteDoc(q);
+    await v.purgeDoc(p);
+    expect(v.getMeta(q)?.parentId).toBeNull();
+  });
+
+  it("purgeDoc doesn't loop on a CRDT-injected cycle", async () => {
+    const v = await openVault(await freshDb());
+    const a = await v.createDoc({ title: "A" });
+    const b = await v.createDoc({ title: "B", parentId: a });
+    const c = await v.createDoc({ title: "C", parentId: b });
+    v.updateMeta(a, { parentId: c });
+    v.deleteDoc(a);
+    v.deleteDoc(c);
+    await v.purgeDoc(b); // ancestors: A (trashed) > C (trashed) > B (itself): no live ancestor
+    expect(v.getMeta(c)?.parentId).toBeNull();
+    expect(v.getMeta(a)?.parentId).toBe(c);
+  });
+
+  it("parentId moves sync between vaults through Yjs updates (incl. concurrent moves forming a cycle)", async () => {
+    const a = await openVault(await freshDb());
+    const b = await openVault(await freshDb());
+    const pipe = (from: Vault, to: Vault) => from.onLocalUpdate((docId, u) => void to.applyRemoteUpdate(docId, u));
+    const unpipes = [pipe(a, b), pipe(b, a)];
+    const settle = async () => {
+      for (let i = 0; i < 2; i++) await Promise.all([a.flush(), b.flush()]);
+    };
+
+    const p = await a.createDoc({ title: "P" });
+    const x = await a.createDoc({ title: "X" });
+    await settle();
+    expect(b.moveDoc(x, p)).toBe(true);
+    await settle();
+    expect(a.getMeta(x)?.parentId).toBe(p);
+    expect(a.moveDoc(x, null)).toBe(true);
+    await settle();
+    expect(b.getMeta(x)?.parentId).toBeNull();
+
+    // Offline: A moves X under P while B moves P under X. Each is valid locally.
+    unpipes.forEach((u) => u());
+    expect(a.moveDoc(x, p)).toBe(true);
+    expect(b.moveDoc(p, x)).toBe(true);
+    Y.applyUpdate(b.catalog, Y.encodeStateAsUpdate(a.catalog), REMOTE_ORIGIN);
+    Y.applyUpdate(a.catalog, Y.encodeStateAsUpdate(b.catalog), REMOTE_ORIGIN);
+    for (const v of [a, b]) {
+      expect(v.getMeta(x)?.parentId).toBe(p);
+      expect(v.getMeta(p)?.parentId).toBe(x);
+      expect(v.isAncestor(x, p)).toBe(true);
+      expect(v.isAncestor(p, x)).toBe(true);
+    }
+    // Untangling the cycle is still possible.
+    expect(a.moveDoc(p, null)).toBe(true);
+    Y.applyUpdate(b.catalog, Y.encodeStateAsUpdate(a.catalog), REMOTE_ORIGIN);
+    expect(b.getMeta(p)?.parentId).toBeNull();
+    expect(b.getMeta(x)?.parentId).toBe(p);
+  });
+});
+
 /* ---------------- multiple tabs: one leader writes, followers relay ---------------- */
 
 describe("Vault leader/follower tabs", () => {

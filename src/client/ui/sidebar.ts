@@ -1,15 +1,24 @@
 /**
- * Collapsible document sidebar: new/import, instant search (title + full text), doc list with per-item menu,
- * trash, settings. Also exports the quiet sync status indicator.
+ * Collapsible document sidebar: new/import, instant search (title + full text), a nested doc tree with per-item
+ * menu, drag-and-drop reparenting and WAI-ARIA tree keyboard navigation, trash, settings.
  *
- * Class names: fp-sidebar (root, provided by index.html), fp-sb-head, fp-brand, fp-sb-new, fp-sb-search,
- * fp-doclist, fp-doc, fp-doc-active, fp-doc-open, fp-doc-title, fp-doc-time, fp-doc-snippet, fp-doc-more,
- * fp-doc-rename, fp-menu, fp-menu-item, fp-trash, fp-trash-list, fp-doc-trashed, fp-doc-forever, fp-trash-foot,
- * fp-trash-empty, fp-sb-foot, fp-icon-btn, fp-status, fp-status-dot.
+ * Tree markup (search box empty):
+ *   ul.fp-doclist[role=tree] > li.fp-tree-item[role=treeitem][data-tree-id][aria-level][aria-expanded?]
+ *     > div.fp-doc[data-id][draggable] (toggle or spacer, .fp-doc-open, .fp-doc-actions)
+ *     > ul.fp-doclist.fp-tree-children[role=group] (only when the node has children and is expanded)
+ * `.fp-doc[data-id]` is always the row, never the item that wraps the children, so `.fp-sb-list .fp-doc` matches
+ * exactly one element per visible doc. With a search query the list is flat (depth 0) and nested matches show their
+ * ancestor path.
+ *
+ * Class names: fp-sidebar (root, provided by index.html), fp-sb-head, fp-brand, fp-sb-actions, fp-sb-new-row,
+ * fp-sb-new, fp-sb-import, fp-sb-search, fp-sb-scroll, fp-sb-list, fp-sb-root-drop, fp-drop-over, fp-sb-empty,
+ * fp-doclist, fp-tree-item, fp-tree-children, fp-doc, fp-doc-active, fp-doc-dragging, fp-doc-drop-target,
+ * fp-doc-toggle, fp-doc-toggle-spacer, fp-doc-open, fp-doc-title, fp-doc-time, fp-doc-path, fp-doc-snippet,
+ * fp-doc-actions, fp-doc-add, fp-doc-more, fp-doc-rename, fp-menu, fp-menu-item, fp-trash, fp-trash-list,
+ * fp-doc-trashed, fp-doc-forever, fp-trash-foot, fp-trash-empty, fp-icon-btn.
  */
-import type { SyncStatus } from "../sync/client";
-import type { SyncStatusSource } from "../app-context";
 import type { DocMeta } from "../storage/vault";
+import { ancestorPath, buildDocTree, effectiveParentId, type DocTreeNode } from "./doc-tree";
 import { ICON, h, relativeTime, snippet, svgIcon, type Shell } from "./shell";
 
 export interface SidebarHandle {
@@ -17,6 +26,12 @@ export interface SidebarHandle {
   focusSearch(): void;
   destroy(): void;
 }
+
+/** dataTransfer type for an in-app doc drag (never "Files", so the app's file-drop import ignores it). */
+const DOC_DRAG_MIME = "application/x-foxpad-doc";
+
+/** Focusable controls inside a row whose focus survives a re-render. */
+const KEEP_FOCUS = [".fp-doc-open", ".fp-doc-add", ".fp-doc-more", ".fp-doc-toggle"];
 
 export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   const { vault } = shell;
@@ -36,6 +51,13 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
 
   const newBtn = h("button", { type: "button", class: "fp-btn fp-btn-primary fp-sb-new" }, svgIcon(ICON.plus, 16), "New document");
   newBtn.addEventListener("click", () => void shell.newDoc());
+  const importBtn = h(
+    "button",
+    { type: "button", class: "fp-btn fp-sb-import", "aria-label": "Import Markdown (.md)", title: "Import Markdown (.md)" },
+    svgIcon(ICON.import, 16),
+  );
+  importBtn.addEventListener("click", () => void shell.importMarkdown());
+  const newRow = h("div", { class: "fp-sb-new-row" }, newBtn, importBtn);
 
   const search = h("input", {
     type: "search",
@@ -47,8 +69,9 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   });
   const searchWrap = h("div", { class: "fp-sb-search" }, svgIcon(ICON.search, 16), search);
 
-  const list = h("ul", { class: "fp-doclist", role: "list" });
-  const listNav = h("nav", { class: "fp-sb-list", "aria-label": "Documents" }, list);
+  const list = h("ul", { class: "fp-doclist", role: "tree", "aria-label": "Documents" });
+  const rootDrop = h("div", { class: "fp-sb-root-drop", hidden: true, text: "Move to top level" });
+  const listNav = h("nav", { class: "fp-sb-list", "aria-label": "Documents" }, rootDrop, list);
   const empty = h("p", { class: "fp-sb-empty", hidden: true });
 
   const trashList = h("ul", { class: "fp-doclist fp-trash-list", role: "list", "aria-label": "Trash" });
@@ -61,12 +84,20 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   });
   const trash = h("details", { class: "fp-trash" }, trashSummary, trashList, h("div", { class: "fp-trash-foot" }, emptyTrashBtn));
 
-  const importBtn = h("button", { type: "button", class: "fp-btn fp-sb-import" }, svgIcon(ICON.upload, 16), "Import .md");
-  importBtn.addEventListener("click", () => void shell.importMarkdown());
-  const foot = h("div", { class: "fp-sb-foot" }, importBtn);
-
   const scroll = h("div", { class: "fp-sb-scroll" }, listNav, empty, trash);
-  root.replaceChildren(head, h("div", { class: "fp-sb-actions" }, newBtn, searchWrap), scroll, foot);
+  root.replaceChildren(head, h("div", { class: "fp-sb-actions" }, newRow, searchWrap), scroll);
+
+  const rowSelector = (id: string) => `.fp-doc[data-id="${CSS.escape(id)}"]`;
+  const searching = () => search.value.trim() !== "";
+  const isMobile = () => typeof matchMedia === "function" && matchMedia("(max-width: 759px)").matches;
+
+  /** Active docs and the full catalog (trashed included), as the tree helpers want them. */
+  const catalog = () => ({ docs: vault.listDocs(), allDocs: vault.listDocs({ includeDeleted: true }) });
+
+  function newSubNote(parentId: string) {
+    shell.setDocCollapsed(parentId, false);
+    void shell.newDoc(parentId);
+  }
 
   /* ---------------- per-item menu ---------------- */
 
@@ -88,7 +119,9 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   function openMenu(anchor: HTMLElement, doc: DocMeta) {
     closeMenu();
     const items: [string, () => void][] = [
+      ["New sub-note", () => newSubNote(doc.id)],
       ["Rename", () => startRename(doc.id)],
+      ["Move to…", () => shell.openMoveDialog(doc.id)],
       ["Export as .md", () => void shell.exportDoc(doc.id)],
       ["Publish…", () => shell.openPublish(doc.id)],
       ["Move to trash", () => shell.deleteDoc(doc.id)],
@@ -138,9 +171,9 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
   let renamingId: string | null = null;
 
   function startRename(id: string) {
-    const li = list.querySelector<HTMLElement>(`li[data-id="${CSS.escape(id)}"]`);
+    const row = list.querySelector<HTMLElement>(rowSelector(id));
     const meta = vault.getMeta(id);
-    if (!li || !meta) return;
+    if (!row || !meta) return;
     renamingId = id;
     const input = h("input", { class: "fp-input fp-doc-rename", "aria-label": "Document title" });
     input.value = meta.title === "Untitled" ? "" : meta.title;
@@ -152,29 +185,130 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
       renamingId = null;
       if (commit) shell.renameDoc(id, input.value);
       render();
-      list.querySelector<HTMLElement>(`li[data-id="${CSS.escape(id)}"] .fp-doc-open`)?.focus();
+      list.querySelector<HTMLElement>(`${rowSelector(id)} .fp-doc-open`)?.focus();
     };
     input.addEventListener("keydown", (e) => {
+      e.stopPropagation(); // keep tree navigation keys out of the text field
       if (e.key === "Enter") {
         e.preventDefault();
         finish(true);
       } else if (e.key === "Escape") {
         e.preventDefault();
-        e.stopPropagation();
         finish(false);
       }
     });
     input.addEventListener("blur", () => finish(true));
-    li.replaceChildren(input);
+    // Only the row is replaced: the nested children list below it stays visible.
+    row.draggable = false;
+    row.replaceChildren(input);
     input.focus();
     input.select();
+  }
+
+  /* ---------------- drag & drop ---------------- */
+
+  let draggingId: string | null = null;
+
+  /** Whether `dragId` may be dropped under `targetId` (null = top level). */
+  function canDropOn(dragId: string, targetId: string | null): boolean {
+    if (!dragId) return false;
+    const { docs, allDocs } = catalog();
+    const parent = effectiveParentId(dragId, docs, allDocs);
+    if (targetId === null) return parent !== null;
+    if (dragId === targetId) return false;
+    if (vault.isAncestor(dragId, targetId)) return false;
+    if (parent === targetId) return false; // already a direct child
+    return true;
+  }
+
+  function clearDragState() {
+    draggingId = null;
+    for (const el of root.querySelectorAll(".fp-doc-dragging, .fp-doc-drop-target, .fp-drop-over")) {
+      el.classList.remove("fp-doc-dragging", "fp-doc-drop-target", "fp-drop-over");
+    }
+    rootDrop.hidden = true;
+  }
+
+  function wireDrag(row: HTMLElement, doc: DocMeta) {
+    row.addEventListener("dragstart", (e: DragEvent) => {
+      if (searching() || renamingId) {
+        e.preventDefault();
+        return;
+      }
+      closeMenu();
+      draggingId = doc.id;
+      row.classList.add("fp-doc-dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.setData(DOC_DRAG_MIME, doc.id);
+        e.dataTransfer.effectAllowed = "move";
+      }
+      const { docs, allDocs } = catalog();
+      if (effectiveParentId(doc.id, docs, allDocs) !== null) rootDrop.hidden = false;
+    });
+    row.addEventListener("dragend", clearDragState);
+    row.addEventListener("dragover", (e: DragEvent) => {
+      if (draggingId === null || !canDropOn(draggingId, doc.id)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      row.classList.add("fp-doc-drop-target");
+    });
+    row.addEventListener("dragleave", (e: DragEvent) => {
+      if (draggingId === null) return;
+      const to = e.relatedTarget as Node | null;
+      if (!to || !row.contains(to)) row.classList.remove("fp-doc-drop-target");
+    });
+    row.addEventListener("drop", (e: DragEvent) => {
+      const dragId = draggingId ?? e.dataTransfer?.getData(DOC_DRAG_MIME) ?? "";
+      if (!dragId || !canDropOn(dragId, doc.id)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      clearDragState();
+      shell.moveDoc(dragId, doc.id);
+    });
+  }
+
+  const isRootDropArea = (e: Event) => e.currentTarget === rootDrop || e.target === scroll || e.target === listNav;
+  const onRootDragOver = (e: DragEvent) => {
+    if (!isRootDropArea(e) || draggingId === null || !canDropOn(draggingId, null)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    rootDrop.classList.add("fp-drop-over");
+  };
+  const onRootDragLeave = (e: DragEvent) => {
+    if (!isRootDropArea(e)) return;
+    rootDrop.classList.remove("fp-drop-over");
+  };
+  const onRootDrop = (e: DragEvent) => {
+    if (!isRootDropArea(e) || draggingId === null || !canDropOn(draggingId, null)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = draggingId;
+    clearDragState();
+    shell.moveDoc(id, null);
+  };
+  for (const el of [rootDrop, scroll]) {
+    el.addEventListener("dragover", onRootDragOver);
+    el.addEventListener("dragleave", onRootDragLeave);
+    el.addEventListener("drop", onRootDrop);
   }
 
   /* ---------------- rendering ---------------- */
 
   let gen = 0;
 
-  function docItem(doc: DocMeta, snip?: string): HTMLLIElement {
+  interface RowOpts {
+    depth: number;
+    /** Tree mode: draggable, with a toggle or spacer. */
+    tree: boolean;
+    hasChildren?: boolean;
+    collapsed?: boolean;
+    snip?: string;
+    path?: string[];
+  }
+
+  function docRow(doc: DocMeta, o: RowOpts): HTMLDivElement {
     const active = doc.id === shell.activeDocId();
     const title = doc.title || "Untitled";
     const open = h(
@@ -182,11 +316,12 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
       { type: "button", class: "fp-doc-open", "aria-current": active ? "page" : undefined },
       h("span", { class: "fp-doc-title", text: title }),
       h("span", { class: "fp-doc-time", text: relativeTime(doc.updatedAt) }),
-      snip ? h("span", { class: "fp-doc-snippet", text: snip }) : null,
+      o.path?.length ? h("span", { class: "fp-doc-path", text: o.path.join(" / ") }) : null,
+      o.snip ? h("span", { class: "fp-doc-snippet", text: o.snip }) : null,
     );
     open.addEventListener("click", () => {
       void shell.openDoc(doc.id);
-      if (matchMedia("(max-width: 759px)").matches) shell.toggleSidebar(false);
+      if (isMobile()) shell.toggleSidebar(false);
     });
     open.addEventListener("dblclick", () => startRename(doc.id));
     open.addEventListener("keydown", (e) => {
@@ -194,6 +329,12 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
         e.preventDefault();
         startRename(doc.id);
       }
+    });
+
+    const add = h("button", { type: "button", class: "fp-doc-add", "aria-label": `New sub-note in ${title}`, title: "New sub-note" }, svgIcon(ICON.plus, 14));
+    add.addEventListener("click", (e) => {
+      e.stopPropagation();
+      newSubNote(doc.id);
     });
     const more = h(
       "button",
@@ -205,7 +346,73 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
       if (menuAnchor === more) closeMenu();
       else openMenu(more, doc);
     });
-    return h("li", { class: active ? "fp-doc fp-doc-active" : "fp-doc", "data-id": doc.id }, open, more);
+
+    let lead: HTMLElement | null = null;
+    if (o.tree && o.hasChildren) {
+      const collapsed = !!o.collapsed;
+      lead = h(
+        "button",
+        {
+          type: "button",
+          class: "fp-doc-toggle",
+          "aria-label": `${collapsed ? "Expand" : "Collapse"} ${title}`,
+          tabindex: "-1",
+          "data-expanded": collapsed ? "false" : "true",
+        },
+        svgIcon(ICON.chevron, 14),
+      );
+      lead.addEventListener("click", (e) => {
+        e.stopPropagation();
+        shell.setDocCollapsed(doc.id, !collapsed);
+        render();
+      });
+    } else if (o.tree) {
+      lead = h("span", { class: "fp-doc-toggle-spacer", "aria-hidden": "true" });
+    }
+
+    const row = h(
+      "div",
+      {
+        class: active ? "fp-doc fp-doc-active" : "fp-doc",
+        "data-id": doc.id,
+        style: `--fp-depth: ${o.depth}`,
+        draggable: o.tree ? "true" : undefined,
+      },
+      lead,
+      open,
+      h("div", { class: "fp-doc-actions" }, add, more),
+    );
+    if (o.tree) wireDrag(row, doc);
+    return row;
+  }
+
+  function treeItem(node: DocTreeNode): HTMLLIElement {
+    const { doc, children, depth } = node;
+    const hasChildren = children.length > 0;
+    const collapsed = hasChildren && shell.isDocCollapsed(doc.id);
+    const li = h(
+      "li",
+      {
+        class: "fp-tree-item",
+        role: "treeitem",
+        "data-tree-id": doc.id,
+        "aria-level": String(depth + 1),
+        "aria-expanded": hasChildren ? (collapsed ? "false" : "true") : undefined,
+      },
+      docRow(doc, { depth, tree: true, hasChildren, collapsed }),
+    );
+    if (hasChildren && !collapsed) {
+      li.append(h("ul", { class: "fp-doclist fp-tree-children", role: "group" }, ...children.map(treeItem)));
+    }
+    return li;
+  }
+
+  function searchItem(doc: DocMeta, path: string[], snip?: string): HTMLLIElement {
+    return h(
+      "li",
+      { class: "fp-tree-item", role: "treeitem", "data-tree-id": doc.id, "aria-level": "1" },
+      docRow(doc, { depth: 0, tree: false, path, snip }),
+    );
   }
 
   function trashItem(doc: DocMeta): HTMLLIElement {
@@ -243,25 +450,31 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
     );
   }
 
-  /** Re-render while keeping focus on the equivalent element. */
+  /**
+   * Re-render while keeping focus on the equivalent element. Rows are `.fp-doc[data-id]` in both the tree
+   * (row div) and the trash (li).
+   */
   function swapList(target: HTMLElement, items: HTMLElement[]) {
     const active = document.activeElement as HTMLElement | null;
-    const focusId = active && target.contains(active) ? active.closest<HTMLElement>("li")?.dataset.id : undefined;
-    const focusCls = active?.dataset.fk
-      ? `[data-fk="${active.dataset.fk}"]`
-      : active?.classList.contains("fp-doc-more")
-        ? ".fp-doc-more"
-        : ".fp-doc-open";
+    const focusId = active && target.contains(active) ? active.closest<HTMLElement>(".fp-doc[data-id]")?.dataset.id : undefined;
+    let focusCls = ".fp-doc-open";
+    if (active?.dataset.fk) focusCls = `[data-fk="${active.dataset.fk}"]`;
+    else {
+      const keep = KEEP_FOCUS.find((sel) => active?.matches(sel));
+      if (keep) focusCls = keep;
+    }
     target.replaceChildren(...items);
-    if (focusId) target.querySelector<HTMLElement>(`li[data-id="${CSS.escape(focusId)}"] ${focusCls}`)?.focus();
+    if (!focusId) return;
+    const row = target.querySelector<HTMLElement>(rowSelector(focusId));
+    (row?.querySelector<HTMLElement>(focusCls) ?? row?.querySelector<HTMLElement>(".fp-doc-open"))?.focus();
   }
 
   function render() {
     if (renamingId) return;
     const myGen = ++gen;
     const q = search.value.trim().toLowerCase();
-    const docs = vault.listDocs();
-    const deleted = vault.listDocs({ includeDeleted: true }).filter((d) => d.deletedAt !== null);
+    const { docs, allDocs } = catalog();
+    const deleted = allDocs.filter((d) => d.deletedAt !== null);
 
     trash.hidden = deleted.length === 0 || !!q;
     trashSummary.textContent = `Trash (${deleted.length})`;
@@ -270,35 +483,35 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
     swapList(trashList, deleted.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)).map(trashItem));
 
     if (!q) {
-      swapList(list, docs.map((d) => docItem(d)));
+      swapList(list, buildDocTree(docs, allDocs).map(treeItem));
       empty.hidden = docs.length > 0;
       empty.textContent = "No documents yet.";
       return;
     }
-    const titleHits = docs.filter((d) => d.title.toLowerCase().includes(q));
-    const show = (items: HTMLElement[]) => {
-      swapList(list, items);
-      empty.hidden = items.length > 0;
+    const titleHits = new Set(docs.filter((d) => d.title.toLowerCase().includes(q)).map((d) => d.id));
+    const paths = new Map<string, string[]>();
+    const pathOf = (id: string) => {
+      let p = paths.get(id);
+      if (!p) paths.set(id, (p = ancestorPath(id, docs, allDocs)));
+      return p;
+    };
+    const item = (d: DocMeta, text: string | undefined): HTMLElement | null => {
+      if (titleHits.has(d.id)) return searchItem(d, pathOf(d.id));
+      if (text?.toLowerCase().includes(q)) return searchItem(d, pathOf(d.id), snippet(text, q, 70));
+      return null;
+    };
+    const show = (items: (HTMLElement | null)[]) => {
+      const shown = items.filter((x): x is HTMLElement => x !== null);
+      swapList(list, shown);
+      empty.hidden = shown.length > 0;
       empty.textContent = `No matches for “${search.value.trim()}”.`;
     };
     // Instant: title matches plus content matches already cached.
-    const instant: HTMLElement[] = [];
-    for (const d of docs) {
-      const t = shell.texts.peek(d.id);
-      if (titleHits.includes(d)) instant.push(docItem(d));
-      else if (t?.toLowerCase().includes(q)) instant.push(docItem(d, snippet(t, q, 70)));
-    }
-    show(instant);
+    show(docs.map((d) => item(d, shell.texts.peek(d.id))));
     // Then full-text over every doc.
     void shell.texts.all(docs.map((d) => d.id)).then((texts) => {
       if (myGen !== gen) return;
-      const items: HTMLElement[] = [];
-      for (const d of docs) {
-        const t = texts.get(d.id) ?? "";
-        if (titleHits.includes(d)) items.push(docItem(d));
-        else if (t.toLowerCase().includes(q)) items.push(docItem(d, snippet(t, q, 70)));
-      }
-      show(items);
+      show(docs.map((d) => item(d, texts.get(d.id) ?? "")));
     });
   }
 
@@ -323,17 +536,54 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
       else first.focus();
     }
   });
-  // Arrow-key navigation between doc items.
+
+  /* ---------------- tree keyboard navigation ---------------- */
+
+  const openOf = (li: Element | null | undefined) => li?.querySelector<HTMLElement>(":scope > .fp-doc .fp-doc-open") ?? null;
+
   list.addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     const t = e.target as HTMLElement;
     if (!t.classList.contains("fp-doc-open")) return;
     const btns = Array.from(list.querySelectorAll<HTMLElement>(".fp-doc-open"));
     const i = btns.indexOf(t);
-    const n = i + (e.key === "ArrowDown" ? 1 : -1);
-    e.preventDefault();
-    if (n < 0) search.focus();
-    else btns[Math.min(n, btns.length - 1)].focus();
+    const li = t.closest<HTMLElement>(".fp-tree-item");
+    const id = li?.dataset.treeId;
+
+    switch (e.key) {
+      case "ArrowDown":
+      case "ArrowUp": {
+        e.preventDefault();
+        const n = i + (e.key === "ArrowDown" ? 1 : -1);
+        if (n < 0) search.focus();
+        else btns[Math.min(n, btns.length - 1)].focus();
+        return;
+      }
+      case "Home":
+      case "End":
+        e.preventDefault();
+        btns[e.key === "Home" ? 0 : btns.length - 1]?.focus();
+        return;
+      case "ArrowRight":
+      case "ArrowLeft": {
+        if (searching() || !li || !id) return;
+        e.preventDefault();
+        const expanded = li.getAttribute("aria-expanded");
+        if (e.key === "ArrowRight") {
+          if (expanded === "false") {
+            shell.setDocCollapsed(id, false);
+            render();
+          } else if (expanded === "true") {
+            openOf(li.querySelector(":scope > .fp-tree-children > .fp-tree-item"))?.focus();
+          }
+        } else if (expanded === "true") {
+          shell.setDocCollapsed(id, true);
+          render();
+        } else {
+          openOf(li.parentElement?.closest(".fp-tree-item"))?.focus();
+        }
+        return;
+      }
+    }
   });
 
   const unsub = vault.onCatalogChange(scheduleRender);
@@ -349,37 +599,8 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
     destroy: () => {
       unsub();
       clearInterval(tick);
+      cancelAnimationFrame(raf);
       closeMenu();
     },
   };
-}
-
-/* ---------------- sync status ---------------- */
-
-const STATUS: Record<SyncStatus, { state: "local" | "syncing" | "synced"; label: string; detail: string }> = {
-  local: { state: "local", label: "Local only", detail: "Sync is off. Link a device in Settings to turn it on." },
-  offline: { state: "local", label: "Local only", detail: "Offline — changes are saved locally and will sync when you reconnect." },
-  error: { state: "local", label: "Local only", detail: "Sync error — saved locally, retrying in the background." },
-  connecting: { state: "syncing", label: "Syncing", detail: "Connecting…" },
-  syncing: { state: "syncing", label: "Syncing", detail: "Syncing encrypted changes…" },
-  synced: { state: "synced", label: "Synced", detail: "All changes synced." },
-};
-
-/** Quiet 3-state sync indicator (Local-only / Syncing / Synced) rendered into `el`. */
-export function createSyncStatus(el: HTMLElement, sync: SyncStatusSource | null): () => void {
-  const dot = h("span", { class: "fp-status-dot", "aria-hidden": "true" });
-  const label = h("span", { class: "fp-status-label" });
-  el.classList.add("fp-status");
-  el.setAttribute("role", "status");
-  el.replaceChildren(dot, label);
-  const set = (s: SyncStatus) => {
-    const info = STATUS[s] ?? STATUS.local;
-    el.dataset.state = info.state;
-    el.dataset.sync = s; // exact status ("local" = sync turned off on this device)
-    label.textContent = info.label;
-    el.title = info.detail;
-    el.setAttribute("aria-label", `${info.label}. ${info.detail}`);
-  };
-  set(sync?.status ?? "local");
-  return sync ? sync.onStatus(set) : () => {};
 }
