@@ -6,7 +6,11 @@
  *   fp-tb-group           group of related controls
  *   fp-tb-sep             vertical separator between groups
  *   fp-tb-btn             toolbar button (contains an .fp-icon svg)
- *   fp-tb-select          block type <select>
+ *   fp-tb-select          block type picker trigger button (shows current style + chevron)
+ *   fp-tb-select-label    current style label inside the trigger
+ *   fp-block-menu         block type listbox (position: fixed, appended to <body>)
+ *   fp-block-option       option inside the listbox; data-value = p | h1..h6; aria-selected marks current
+ *   fp-block-preview      option text rendered in the style it applies
  *   fp-tb-table-group     contextual table controls group (hidden unless cursor is in a table)
  *   fp-active             button state: format active at the selection (also aria-pressed=true)
  *   fp-hidden             hidden element
@@ -248,6 +252,189 @@ class LinkPopover {
   }
 }
 
+const BLOCK_TYPES: readonly (readonly [string, string])[] = [
+  ["p", "Normal text"],
+  ["h1", "Heading 1"],
+  ["h2", "Heading 2"],
+  ["h3", "Heading 3"],
+  ["h4", "Heading 4"],
+  ["h5", "Heading 5"],
+  ["h6", "Heading 6"],
+];
+
+/** Toolbar dropdown for paragraph/heading level whose options are rendered in their own style. */
+class BlockTypePicker {
+  readonly trigger: HTMLButtonElement;
+  private label: HTMLSpanElement;
+  private menu: HTMLDivElement;
+  private options: HTMLDivElement[] = [];
+  private value = "";
+  private active = 0;
+  private onDocMouseDown = (e: MouseEvent) => {
+    const t = e.target as Node;
+    if (!this.menu.contains(t) && !this.trigger.contains(t)) this.close(false);
+  };
+  private onViewportChange = (e: Event) => {
+    if (e.target instanceof Node && this.menu.contains(e.target)) return; // the menu's own scroll
+    this.close(false);
+  };
+
+  constructor(
+    private doc: Document,
+    private onPick: (value: string) => void,
+    private onCancel: () => void,
+  ) {
+    const trigger = doc.createElement("button");
+    trigger.type = "button";
+    trigger.className = "fp-tb-select";
+    trigger.title = "Text style";
+    trigger.setAttribute("aria-label", "Text style");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    const label = doc.createElement("span");
+    label.className = "fp-tb-select-label";
+    const chevron = svgIcon("chevron", 14, doc);
+    chevron.classList.add("fp-tb-select-chevron");
+    trigger.append(label, chevron);
+
+    const menu = doc.createElement("div");
+    menu.className = "fp-block-menu fp-hidden";
+    menu.id = `fp-block-menu-${Math.random().toString(36).slice(2, 8)}`;
+    menu.setAttribute("role", "listbox");
+    menu.setAttribute("aria-label", "Text style");
+    menu.tabIndex = -1;
+    trigger.setAttribute("aria-controls", menu.id);
+    BLOCK_TYPES.forEach(([value, text], i) => {
+      const o = doc.createElement("div");
+      o.className = "fp-block-option";
+      o.id = `${menu.id}-${value}`;
+      o.dataset.value = value;
+      o.setAttribute("role", "option");
+      o.setAttribute("aria-selected", "false");
+      const preview = doc.createElement("span");
+      preview.className = `fp-block-preview fp-block-preview-${value}`;
+      preview.textContent = text;
+      o.appendChild(preview);
+      o.addEventListener("mousedown", (e) => e.preventDefault()); // keep editor selection
+      o.addEventListener("mousemove", () => this.setActive(i));
+      o.addEventListener("click", () => this.pick(value));
+      menu.appendChild(o);
+      this.options.push(o);
+    });
+
+    trigger.addEventListener("mousedown", (e) => e.preventDefault()); // keep editor focus/selection
+    trigger.addEventListener("click", () => (this.isOpen ? this.close(true) : this.open(false)));
+    trigger.addEventListener("keydown", (e) => {
+      if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) {
+        e.preventDefault();
+        this.open(true, e.key === "ArrowUp" ? -1 : 0);
+      }
+    });
+    menu.addEventListener("keydown", (e) => this.onKey(e));
+
+    this.trigger = trigger;
+    this.label = label;
+    this.menu = menu;
+    this.setValue("");
+    doc.body.appendChild(menu);
+  }
+
+  get isOpen(): boolean {
+    return !this.menu.classList.contains("fp-hidden");
+  }
+
+  setValue(value: string): void {
+    this.value = value;
+    const entry = BLOCK_TYPES.find(([v]) => v === value);
+    this.label.textContent = entry ? entry[1] : "—";
+    this.trigger.dataset.value = value;
+    for (const o of this.options) o.setAttribute("aria-selected", o.dataset.value === value ? "true" : "false");
+  }
+
+  setDisabled(disabled: boolean): void {
+    this.trigger.disabled = disabled;
+    if (disabled) this.close(false);
+  }
+
+  private open(focusMenu: boolean, start = 0): void {
+    if (this.trigger.disabled || this.isOpen) return;
+    const current = this.options.findIndex((o) => o.dataset.value === this.value);
+    this.setActive(current >= 0 ? current : start < 0 ? this.options.length - 1 : 0);
+    this.menu.classList.remove("fp-hidden");
+    this.trigger.setAttribute("aria-expanded", "true");
+    this.position();
+    this.doc.addEventListener("mousedown", this.onDocMouseDown, true);
+    const win = this.doc.defaultView;
+    win?.addEventListener("resize", this.onViewportChange);
+    win?.addEventListener("scroll", this.onViewportChange, true);
+    if (focusMenu) this.menu.focus();
+  }
+
+  private position(): void {
+    const r = this.trigger.getBoundingClientRect();
+    const win = this.doc.defaultView;
+    const width = this.menu.offsetWidth || 220;
+    const height = this.menu.offsetHeight || 300;
+    let left = r.left;
+    let top = r.bottom + 4;
+    if (win) {
+      left = Math.max(8, Math.min(left, win.innerWidth - width - 8));
+      if (top + height > win.innerHeight - 8 && r.top - height - 4 >= 8) top = r.top - height - 4;
+    }
+    this.menu.style.left = `${Math.round(left)}px`;
+    this.menu.style.top = `${Math.round(top)}px`;
+  }
+
+  private setActive(i: number): void {
+    this.active = (i + this.options.length) % this.options.length;
+    this.options.forEach((o, j) => o.classList.toggle("fp-active", j === this.active));
+    this.menu.setAttribute("aria-activedescendant", this.options[this.active].id);
+    this.options[this.active].scrollIntoView?.({ block: "nearest" });
+  }
+
+  private onKey(e: KeyboardEvent): void {
+    const keys: Record<string, () => void> = {
+      ArrowDown: () => this.setActive(this.active + 1),
+      ArrowUp: () => this.setActive(this.active - 1),
+      Home: () => this.setActive(0),
+      End: () => this.setActive(this.options.length - 1),
+      Enter: () => this.pick(this.options[this.active].dataset.value!),
+      " ": () => this.pick(this.options[this.active].dataset.value!),
+      Escape: () => this.close(true),
+      Tab: () => this.close(true),
+    };
+    const digit = /^[0-6]$/.test(e.key) ? +e.key : -1;
+    if (digit >= 0) {
+      e.preventDefault();
+      this.pick(BLOCK_TYPES[digit][0]);
+    } else if (keys[e.key]) {
+      e.preventDefault();
+      keys[e.key]();
+    }
+  }
+
+  private pick(value: string): void {
+    this.close(false);
+    this.onPick(value);
+  }
+
+  close(refocus: boolean): void {
+    if (!this.isOpen) return;
+    this.menu.classList.add("fp-hidden");
+    this.trigger.setAttribute("aria-expanded", "false");
+    this.doc.removeEventListener("mousedown", this.onDocMouseDown, true);
+    const win = this.doc.defaultView;
+    win?.removeEventListener("resize", this.onViewportChange);
+    win?.removeEventListener("scroll", this.onViewportChange, true);
+    if (refocus) this.onCancel();
+  }
+
+  destroy(): void {
+    this.close(false);
+    this.menu.remove();
+  }
+}
+
 /** Renders the minimal formatting toolbar into `mount`, tracking `view` state. Includes link popover & table controls. */
 export function createToolbar(mount: HTMLElement, getView: () => EditorView | null): { update(): void; destroy(): void } {
   const doc = mount.ownerDocument;
@@ -300,42 +487,20 @@ export function createToolbar(mount: HTMLElement, getView: () => EditorView | nu
     return s;
   };
 
-  // Block type select
-  const select = doc.createElement("select");
-  select.className = "fp-tb-select";
-  select.title = "Text style";
-  select.setAttribute("aria-label", "Text style");
-  const options: [string, string][] = [
-    ["", "—"],
-    ["p", "Normal text"],
-    ["h1", "Heading 1"],
-    ["h2", "Heading 2"],
-    ["h3", "Heading 3"],
-    ["h4", "Heading 4"],
-    ["h5", "Heading 5"],
-    ["h6", "Heading 6"],
-  ];
-  for (const [value, label] of options) {
-    const o = doc.createElement("option");
-    o.value = value;
-    o.textContent = label;
-    if (!value) {
-      o.disabled = true;
-      o.hidden = true;
-    }
-    select.appendChild(o);
-  }
-  select.addEventListener("change", () => {
+  // Block type picker: a custom listbox so each option previews its own style.
+  const blockPicker = new BlockTypePicker(doc, (value) => {
     const view = getView();
-    if (!view || !select.value) return;
-    const level = select.value === "p" ? 0 : +select.value.slice(1);
-    setHeading(level)(view.state, view.dispatch, view);
+    if (!view) return;
+    setHeading(value === "p" ? 0 : +value.slice(1))(view.state, view.dispatch, view);
     view.focus();
     update();
+  }, () => {
+    const view = getView();
+    if (view && !view.isDestroyed) view.focus();
   });
   const blockGroup = doc.createElement("div");
   blockGroup.className = "fp-tb-group";
-  blockGroup.appendChild(select);
+  blockGroup.appendChild(blockPicker.trigger);
 
   const markBtn = (id: string, title: string, label: IconName, mark: typeof m.strong): ButtonSpec => ({
     id,
@@ -442,8 +607,8 @@ export function createToolbar(mount: HTMLElement, getView: () => EditorView | nu
       if (parent.type === n.paragraph) value = "p";
       else if (parent.type === n.heading) value = `h${parent.attrs.level}`;
     }
-    select.value = value;
-    select.disabled = !state || (value === "" && !setBlockType(n.paragraph)(state));
+    blockPicker.setValue(value);
+    blockPicker.setDisabled(!state || view?.editable === false || (value === "" && !setBlockType(n.paragraph)(state)));
   }
 
   const onEditorUpdate = (e: Event) => {
@@ -466,6 +631,7 @@ export function createToolbar(mount: HTMLElement, getView: () => EditorView | nu
       doc.removeEventListener(EDITOR_UPDATE_EVENT, onEditorUpdate);
       doc.removeEventListener(LINK_REQUEST_EVENT, onLinkRequest);
       popover.destroy();
+      blockPicker.destroy();
       root.remove();
     },
   };

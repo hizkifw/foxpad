@@ -403,9 +403,11 @@ async function phase1(): Promise<void> {
     eq(await ed.locator("strong").count(), 0, "Ctrl+B unbold");
     await p.keyboard.press(`${MOD}+b`);
     eq(await ed.locator("strong").count(), 1, "Ctrl+B bold");
-    await p.selectOption(".fp-tb-select", "h2");
+    await p.click(".fp-tb-select");
+    await p.click('.fp-block-option[data-value="h2"]');
     await until(async () => (await ed.locator("h2").count()) === 1, "h2 via select");
-    await p.selectOption(".fp-tb-select", "p");
+    await p.click(".fp-tb-select");
+    await p.click('.fp-block-option[data-value="p"]');
     await until(async () => (await ed.locator("h2").count()) === 0, "back to paragraph");
     await p.click('.fp-toolbar [aria-label^="Bulleted list"]');
     eq(await ed.locator("ul li").count(), 1, "bullet list");
