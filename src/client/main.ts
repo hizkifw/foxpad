@@ -1,6 +1,7 @@
 /**
  * Foxpad app shell bootstrap: storage + keys + sync, editor/toolbar/sidebar/palette wiring, theme, shortcuts.
  */
+import "./editor/vim/vim.css";
 import "./styles/editor.css";
 import "./styles/main.css";
 import "./styles/print.css";
@@ -10,7 +11,7 @@ import { fromBase64Url, toBase64Url } from "../shared/base64";
 import { syncPath } from "../shared/protocol";
 import type { FontChoice, Theme } from "./app-context";
 import { deriveVaultKeys, generateVaultKey } from "./crypto/e2ee";
-import { createEditor, type EditorHandle } from "./editor/index";
+import { createEditor, type EditorHandle, type VimMode, type VimPluginState } from "./editor/index";
 import { createToolbar } from "./editor/toolbar";
 import {
   downloadMarkdown,
@@ -210,6 +211,7 @@ async function boot(
   let meta = await db.getMeta();
   applyTheme(meta.theme ?? "system");
   applyFont(meta.font ?? "sans");
+  let vimEnabled = !!meta.vimMode;
 
   const vaultKey = fromBase64Url(storedKey);
   const keys = await deriveVaultKeys(vaultKey);
@@ -371,8 +373,41 @@ async function boot(
   const titleEl = $<HTMLTextAreaElement>("fp-title");
   const printTitle = $("fp-print-title");
   const editorMount = $("fp-editor");
+  const vimStatusEl = $("fp-vim-status");
   const emptyEl = $("fp-empty");
   const emptyText = $("fp-empty-text");
+
+  const VIM_MODE_LABEL: Record<VimMode, string> = {
+    normal: "Normal",
+    insert: "Insert",
+    visual: "Visual",
+    "visual-line": "Visual line",
+  };
+
+  function renderVimStatus(st: VimPluginState | null): void {
+    if (!st || !st.enabled || !current) {
+      vimStatusEl.hidden = true;
+      vimStatusEl.replaceChildren();
+      delete vimStatusEl.dataset.mode;
+      return;
+    }
+    vimStatusEl.hidden = false;
+    vimStatusEl.dataset.mode = st.mode;
+    const dot = document.createElement("span");
+    dot.className = "fp-vim-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const modeSpan = document.createElement("span");
+    modeSpan.className = "fp-vim-mode";
+    modeSpan.textContent = VIM_MODE_LABEL[st.mode];
+    if (st.pending) {
+      const pendingSpan = document.createElement("span");
+      pendingSpan.className = "fp-vim-pending";
+      pendingSpan.textContent = st.pending;
+      vimStatusEl.replaceChildren(dot, modeSpan, pendingSpan);
+    } else {
+      vimStatusEl.replaceChildren(dot, modeSpan);
+    }
+  }
 
   /* ---------- open-doc bookkeeping ---------- */
   // Y.Docs are refcounted so exporting a doc never closes the one under the editor.
@@ -441,6 +476,7 @@ async function boot(
     editor.destroy();
     editorMount.replaceChildren();
     release(id);
+    renderVimStatus(null);
     toolbar.update();
   }
 
@@ -453,8 +489,17 @@ async function boot(
     }
     const ydoc = await acquire(id);
     closeCurrent();
-    const editor = createEditor(editorMount, ydoc, { onChange: scheduleAutoTitle });
+    let pendingVimState: VimPluginState | null = null;
+    const editor = createEditor(editorMount, ydoc, {
+      onChange: scheduleAutoTitle,
+      vimMode: vimEnabled,
+      onVimStateChange: (st) => {
+        pendingVimState = st;
+        renderVimStatus(st);
+      },
+    });
     current = { id, ydoc, editor };
+    renderVimStatus(pendingVimState);
     emptyEl.hidden = true;
     page.hidden = false;
     showTitle(vault.getMeta(id)?.title ?? UNTITLED);
@@ -638,6 +683,7 @@ async function boot(
     editor.destroy();
     editorMount.replaceChildren();
     refs.delete(id);
+    renderVimStatus(null);
     toolbar.update();
     if (booted) openFallback();
   });
@@ -666,6 +712,12 @@ async function boot(
     setFont(f) {
       applyFont(f);
       writeMeta({ font: f });
+    },
+    setVimMode(on) {
+      vimEnabled = on;
+      current?.editor.setVimMode(on);
+      if (!on) renderVimStatus(null);
+      writeMeta({ vimMode: on });
     },
     toast,
     async newDoc() {
@@ -791,6 +843,11 @@ async function boot(
       const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
       shell.setTheme(dark ? "light" : "dark");
     },
+    toggleVimMode() {
+      const next = !vimEnabled;
+      shell.setVimMode(next);
+      toast(next ? "Vim mode on." : "Vim mode off.");
+    },
     openSettings: () => void loadSettings().then((m) => m.openSettings(shell), onLoadError),
     openPublish: (id) => void loadSettings().then((m) => m.openPublishDialog(shell, id), onLoadError),
     openPalette: () => palette.open(),
@@ -811,6 +868,7 @@ async function boot(
   registerCommand({ id: "new", title: "New document", keywords: "create add", run: () => shell.newDoc() });
   registerCommand({ id: "sidebar", title: "Toggle sidebar", shortcut: `${MOD}\\`, run: () => toggleSidebar() });
   registerCommand({ id: "theme", title: "Toggle theme", keywords: "dark light appearance mode", run: () => shell.toggleTheme() });
+  registerCommand({ id: "vim", title: "Toggle Vim mode", keywords: "vim modal keybindings normal insert visual editor", run: () => shell.toggleVimMode() });
   registerCommand({ id: "search", title: "Search documents", keywords: "find filter sidebar", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
   registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });
   registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });

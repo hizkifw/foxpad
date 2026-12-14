@@ -55,6 +55,7 @@ function keptPrefs(meta: MetaRecord): Partial<MetaRecord> {
   const keep: Partial<MetaRecord> = {};
   if (meta.theme) keep.theme = meta.theme;
   if (meta.font) keep.font = meta.font;
+  if (meta.vimMode !== undefined) keep.vimMode = meta.vimMode;
   if (meta.sidebarCollapsed !== undefined) keep.sidebarCollapsed = meta.sidebarCollapsed;
   return keep;
 }
@@ -262,6 +263,7 @@ export function openSettings(app: AppContext): void {
 
   d.body.append(
     appearanceSection(app),
+    editorSection(app),
     syncSection(app, d),
     backupSection(app),
     publishingSection(app, d),
@@ -324,6 +326,35 @@ function appearanceSection(app: AppContext): HTMLElement {
     })
     .catch(() => undefined);
   return section("Appearance", theme.el, font.el);
+}
+
+/* ---------------- Editor ---------------- */
+
+function editorSection(app: AppContext): HTMLElement {
+  const input = h("input", { type: "checkbox", id: "fp-vim-mode" });
+  input.addEventListener("change", () => app.setVimMode(input.checked));
+  void app.db
+    .getMeta()
+    .then((m) => {
+      input.checked = !!m.vimMode;
+    })
+    .catch(() => undefined);
+  const label = h(
+    "label",
+    { class: "fp-toggle", for: "fp-vim-mode" },
+    input,
+    h(
+      "span",
+      {},
+      h("strong", { text: "Vim mode" }),
+      h("br"),
+      h("span", {
+        class: "fp-muted",
+        text: "Modal keyboard editing (Normal, Insert, Visual). Press Esc or Ctrl+[ to return to Normal mode.",
+      }),
+    ),
+  );
+  return section("Editor", label);
 }
 
 /* ---------------- Sync & devices ---------------- */

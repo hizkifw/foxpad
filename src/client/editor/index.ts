@@ -9,13 +9,23 @@ import { FRAGMENT_NAME } from "../io/markdown-io";
 import { parseMarkdown } from "./markdown";
 import { buildPlugins } from "./plugins";
 import { schema } from "./schema";
+import { getVimState, setVimEnabled, setVimMode, type VimMode, type VimPluginState } from "./vim/index";
 
 export { schema } from "./schema";
 export { parseMarkdown, serializeMarkdown } from "./markdown";
 export { EDITOR_UPDATE_EVENT, LINK_REQUEST_EVENT } from "./plugins";
+export { getVimState, setVimEnabled, setVimMode };
+export type { VimMode, VimPluginState };
+
+export interface EditorOptions {
+  onChange?: () => void;
+  vimMode?: boolean;
+  onVimStateChange?: (state: VimPluginState) => void;
+}
 
 export interface EditorHandle {
   view: EditorView;
+  setVimMode(enabled: boolean): void;
   destroy(): void;
   focus(): void;
 }
@@ -70,9 +80,18 @@ function flattenTableCells(html: string, doc: Document): string {
 }
 
 /** Binds a ProseMirror view to ydoc.getXmlFragment("prosemirror") via y-prosemirror (ySyncPlugin + yUndoPlugin). */
-export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: { onChange?: () => void } = {}): EditorHandle {
+export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOptions = {}): EditorHandle {
   const fragment = ydoc.getXmlFragment(FRAGMENT_NAME);
-  const state = EditorState.create({ schema, plugins: buildPlugins(schema, fragment) });
+  const state = EditorState.create({
+    schema,
+    plugins: buildPlugins(schema, fragment, {
+      enabled: !!opts.vimMode,
+      onStateChange: opts.onVimStateChange ? (st) => opts.onVimStateChange?.(st) : undefined,
+      clipboard: {
+        writeText: (text) => (typeof navigator !== "undefined" ? navigator.clipboard?.writeText(text) : undefined),
+      },
+    }),
+  });
 
   const view: EditorView = new EditorView(mount, {
     state,
@@ -116,6 +135,7 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: { onChange?:
 
   return {
     view,
+    setVimMode: (enabled) => setVimEnabled(view, enabled),
     focus: () => view.focus(),
     destroy: () => view.destroy(),
   };

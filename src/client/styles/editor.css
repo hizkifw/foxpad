@@ -16,6 +16,10 @@
   outline: none;
   color: var(--fp-fg);
   caret-color: var(--fp-fg);
+  --pm-vim-cursor-bg: var(--fp-fg);
+  --pm-vim-cursor-fg: var(--fp-bg);
+  --pm-vim-cursor-unfocused: var(--fp-muted);
+  --pm-vim-visual-bg: color-mix(in srgb, var(--fp-accent) 20%, transparent);
   line-height: 1.6;
   min-height: 60vh;
   padding-bottom: 30vh;
@@ -94,25 +98,58 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
   border-radius: 4px;
   padding: 0.1em 0.3em;
 }
+.fp-editor-content .fp-code-wrap {
+  position: relative;
+}
 .fp-editor-content pre {
   background: var(--fp-code-bg);
   border: 1px solid var(--fp-border);
   border-radius: 6px;
   padding: 0.75em 1em;
+  margin: 0;
   overflow-x: auto;
   position: relative;
   tab-size: 4;
 }
 .fp-editor-content pre code { background: none; padding: 0; font-size: 0.875em; border-radius: 0; }
-.fp-editor-content pre[data-language]::after {
-  content: attr(data-language);
+.fp-editor-content .fp-code-lang {
   position: absolute;
-  top: 0.3em;
-  right: 0.6em;
-  font-size: 0.7em;
+  top: 0.35em;
+  right: 0.5em;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
   color: var(--fp-muted);
-  font-family: ui-monospace, monospace;
-  pointer-events: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.72em;
+  line-height: 1.4;
+  text-align: right;
+  field-sizing: content;
+  min-width: 2.5ch;
+  max-width: 18ch;
+  opacity: 0;
+  transition: opacity 0.12s ease, border-color 0.12s ease, background-color 0.12s ease;
+}
+.fp-editor-content .fp-code-wrap.fp-has-lang .fp-code-lang,
+.fp-editor-content .fp-code-wrap:hover .fp-code-lang,
+.fp-editor-content .fp-code-wrap:focus-within .fp-code-lang {
+  opacity: 1;
+}
+.fp-editor-content .fp-code-lang:hover {
+  border-color: var(--fp-border);
+  background: var(--fp-bg);
+}
+.fp-editor-content .fp-code-lang:focus {
+  outline: none;
+  border-color: var(--fp-accent);
+  background: var(--fp-bg);
+  color: var(--fp-fg);
+  text-align: left;
+}
+.fp-editor-content .fp-code-lang::placeholder {
+  color: var(--fp-muted);
+  opacity: 0.7;
 }
 
 /* Lists */

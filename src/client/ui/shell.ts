@@ -31,6 +31,7 @@ export interface Shell extends AppContext {
   emptyTrash(): Promise<boolean>;
   toggleSidebar(force?: boolean): void;
   toggleTheme(): void;
+  toggleVimMode(): void;
   openSettings(): void;
   openPublish(id: string): void;
   openPalette(): void;

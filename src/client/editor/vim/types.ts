@@ -1,0 +1,155 @@
+/**
+ * Public and internal types for the standalone ProseMirror Vim plugin.
+ *
+ * This module depends only on `prosemirror-model`, `prosemirror-state`, and `prosemirror-view`
+ * so the `vim/` directory can be extracted as an independent package without modification.
+ */
+import type { Slice } from "prosemirror-model";
+import type { Command } from "prosemirror-state";
+import type { EditorView } from "prosemirror-view";
+
+export type VimMode = "normal" | "insert" | "visual" | "visual-line";
+
+export interface VimRegister {
+  /** ProseMirror slice preserving rich-text nodes and marks where applicable. */
+  readonly slice: Slice;
+  /** Plain-text representation for clipboard interop and code-block pasting. */
+  readonly text: string;
+  /** Whether the yanked/deleted content represents whole lines/blocks. */
+  readonly linewise: boolean;
+}
+
+export interface VimPluginState {
+  /** Whether Vim modal editing is currently enabled. */
+  readonly enabled: boolean;
+  /** Active Vim mode (meaningful when `enabled` is true). */
+  readonly mode: VimMode;
+  /** Human-readable pending key sequence (e.g. "2", "d", "2d", "g", "f"). */
+  readonly pending: string;
+  /** Unnamed register containing the last yanked or deleted content. */
+  readonly register: VimRegister | null;
+}
+
+export interface VimClipboard {
+  /** Optional hook to mirror yanked plain text to the host clipboard. */
+  writeText?: (text: string) => void | Promise<void>;
+}
+
+export interface VimOptions {
+  /** Whether Vim mode starts enabled. Default: `true`. */
+  enabled?: boolean;
+  /** Initial mode when Vim is enabled. Default: `"normal"`. */
+  initialMode?: "normal" | "insert";
+  /** Undo command (e.g. `undo` from `prosemirror-history` or `y-prosemirror`). */
+  undo?: Command;
+  /** Redo command (e.g. `redo` from `prosemirror-history` or `y-prosemirror`). */
+  redo?: Command;
+  /** Optional clipboard integration for mirroring yanked text. */
+  clipboard?: VimClipboard;
+  /** Called whenever `enabled`, `mode`, or `pending` changes. */
+  onStateChange?: (state: VimPluginState, view: EditorView) => void;
+  /**
+   * Escape hatch allowing the host app to claim a keydown event before Vim processes it.
+   * Return `true` to let ProseMirror / the browser handle the event as usual.
+   */
+  shouldIgnoreKey?: (event: KeyboardEvent, state: VimPluginState) => boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Internal types                                                             */
+/* -------------------------------------------------------------------------- */
+
+export type OperatorName = "d" | "c" | "y";
+export type FindKind = "f" | "F" | "t" | "T";
+
+export interface LastFind {
+  readonly kind: FindKind;
+  readonly char: string;
+}
+
+export interface LineRange {
+  /** Start document position of this logical line (inside its textblock). */
+  readonly from: number;
+  /** End document position of this logical line (inside its textblock). */
+  readonly to: number;
+  /** Start content position of the enclosing textblock (`$pos.start()`). */
+  readonly blockStart: number;
+  /** End content position of the enclosing textblock (`$pos.end()`). */
+  readonly blockEnd: number;
+  /** True when this line is one `\n`-delimited line inside a code textblock. */
+  readonly isCodeLine: boolean;
+}
+
+export type MotionSpec =
+  | { readonly kind: "simple"; readonly key: string }
+  | { readonly kind: "g"; readonly key: string }
+  | { readonly kind: "find"; readonly findKind: FindKind; readonly char: string };
+
+export interface MotionResult {
+  /** Target position after the motion. */
+  readonly pos: number;
+  /** Whether the character at `pos` is included when used with an operator. */
+  readonly inclusive: boolean;
+  /** Whether the motion operates on whole lines (e.g. `j`, `k`, `G`, `gg`). */
+  readonly linewise: boolean;
+  /**
+   * Updated desired horizontal column:
+   * - `undefined`: clear desired column
+   * - `number` (including `Infinity` for `$`): keep/set desired column
+   */
+  readonly goalColumn?: number;
+}
+
+export type InsertEntry = "i" | "I" | "a" | "A" | "o" | "O" | "s" | "S" | "C";
+
+export type DotAction =
+  | {
+      readonly kind: "operator-motion";
+      readonly op: "d" | "c";
+      readonly motion: MotionSpec;
+      readonly count: number;
+      readonly insertedText?: string;
+    }
+  | {
+      readonly kind: "operator-line";
+      readonly op: "d" | "c";
+      readonly count: number;
+      readonly insertedText?: string;
+    }
+  | {
+      readonly kind: "normal-edit";
+      readonly cmd: "x" | "X" | "p" | "P" | "J" | "~";
+      readonly count: number;
+    }
+  | {
+      readonly kind: "replace";
+      readonly char: string;
+      readonly count: number;
+    }
+  | {
+      readonly kind: "insert";
+      readonly entry: InsertEntry;
+      readonly count: number;
+      readonly insertedText: string;
+    };
+
+export interface InsertRecording {
+  readonly baseAction:
+    | { readonly kind: "operator-motion"; readonly op: "c"; readonly motion: MotionSpec; readonly count: number }
+    | { readonly kind: "operator-line"; readonly op: "c"; readonly count: number }
+    | { readonly kind: "insert"; readonly entry: InsertEntry; readonly count: number };
+  insertedText: string;
+}
+
+export interface VimInternalState extends VimPluginState {
+  readonly countStr: string;
+  readonly operator: OperatorName | null;
+  readonly operatorCount: number | null;
+  readonly prefix: "g" | null;
+  readonly awaitingChar: FindKind | "r" | null;
+  readonly goalColumn: number | null;
+  readonly lastFind: LastFind | null;
+  readonly visualAnchor: number | null;
+  readonly visualHead: number | null;
+  readonly lastChange: DotAction | null;
+}

@@ -170,4 +170,46 @@ describe("editor", () => {
     expect(normalizeHref("me@example.com")).toBe("mailto:me@example.com");
     expect(normalizeHref("javascript:alert(1)")).toBeNull();
   });
+
+  test("code block language is editable via inline input and persists to Y.Doc", async () => {
+    const { view, ydoc, ed } = await setup("```js\nconsole.log(1);\n```\n");
+    const input = view.dom.querySelector<HTMLInputElement>(".fp-code-lang")!;
+    expect(input).toBeTruthy();
+    expect(input.value).toBe("js");
+
+    // Edit language and commit with Enter.
+    input.dispatchEvent(new FocusEvent("focus"));
+    input.value = "typescript";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(yDocToMarkdown(ydoc)).toBe("```typescript\nconsole.log(1);\n```\n");
+    expect(view.dom.querySelector("pre")!.getAttribute("data-language")).toBe("typescript");
+
+    // Clear language via blur.
+    input.dispatchEvent(new FocusEvent("focus"));
+    input.value = "   ";
+    input.dispatchEvent(new FocusEvent("blur"));
+    expect(yDocToMarkdown(ydoc)).toBe("```\nconsole.log(1);\n```\n");
+    expect(view.dom.querySelector("pre")!.getAttribute("data-language")).toBeNull();
+
+    // Escape reverts unsaved edit.
+    input.dispatchEvent(new FocusEvent("focus"));
+    input.value = "rust";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(input.value).toBe("");
+    expect(yDocToMarkdown(ydoc)).toBe("```\nconsole.log(1);\n```\n");
+    ed.destroy();
+  });
+
+  test("trailing paragraph is always present after trailing code block, table, blockquote, or hr", async () => {
+    const { view, ydoc, ed } = await setup("```js\nconsole.log('hi');\n```\n");
+    expect(view.state.doc.lastChild!.type.name).toBe("paragraph");
+    expect(view.state.doc.lastChild!.textContent).toBe("");
+    // Markdown serialization still omits the trailing blank paragraph until text is added.
+    expect(yDocToMarkdown(ydoc)).toBe("```js\nconsole.log('hi');\n```\n");
+    // Typing in the trailing paragraph works cleanly after the code block.
+    view.dispatch(view.state.tr.setSelection(TextSelection.atEnd(view.state.doc)));
+    typeText(view, "After code");
+    expect(yDocToMarkdown(ydoc)).toBe("```js\nconsole.log('hi');\n```\n\nAfter code\n");
+    ed.destroy();
+  });
 });

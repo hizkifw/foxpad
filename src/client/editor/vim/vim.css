@@ -1,0 +1,50 @@
+/*
+ * Standalone styles for the ProseMirror Vim plugin.
+ * Customize via CSS variables:
+ *   --pm-vim-cursor-bg         Block cursor fill when focused
+ *   --pm-vim-cursor-fg         Character color under the block cursor
+ *   --pm-vim-cursor-unfocused  Outline color when blurred
+ *   --pm-vim-visual-bg         Visual-line selection highlight
+ */
+
+.ProseMirror.ProseMirror-vim-normal,
+.ProseMirror.ProseMirror-vim-visual,
+.ProseMirror.ProseMirror-vim-visual-line {
+  caret-color: transparent;
+}
+
+/* Block cursor on an existing character */
+.ProseMirror-vim-cursor {
+  border-radius: 1px;
+  outline: 1px solid var(--pm-vim-cursor-unfocused, rgb(128 128 128 / 0.5));
+  outline-offset: -1px;
+}
+
+.ProseMirror-focused .ProseMirror-vim-cursor {
+  background-color: var(--pm-vim-cursor-bg, currentColor);
+  color: var(--pm-vim-cursor-fg, #ffffff);
+  outline: none;
+}
+
+/* Block cursor on an empty line or before an inline leaf (e.g. hard break) */
+.ProseMirror-vim-cursor-empty {
+  display: inline-block;
+  width: 0.55em;
+  height: 1.15em;
+  vertical-align: text-bottom;
+  border-radius: 1px;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 1px solid var(--pm-vim-cursor-unfocused, rgb(128 128 128 / 0.5));
+}
+
+.ProseMirror-focused .ProseMirror-vim-cursor-empty {
+  background-color: var(--pm-vim-cursor-bg, currentColor);
+  border-color: transparent;
+}
+
+/* Visual-line selection highlight (covers empty lines too) */
+.ProseMirror-vim-visual-line-block {
+  background-color: var(--pm-vim-visual-bg, rgb(59 130 246 / 0.22));
+  border-radius: 2px;
+}

@@ -9,6 +9,7 @@ export interface MetaRecord {
   syncedOnce?: boolean; // true after first full push of local state to the relay
   theme?: "system" | "light" | "dark";
   font?: "sans" | "serif" | "system";
+  vimMode?: boolean;
   activeDocId?: string;
   sidebarCollapsed?: boolean;
   /** Vault key used before the last pairing (Settings → Sync can switch back to it). */

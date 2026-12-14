@@ -1,0 +1,567 @@
+// @vitest-environment happy-dom
+import { describe, expect, test, vi } from "vitest";
+import * as Y from "yjs";
+import { history, redo as pmRedo, undo as pmUndo } from "prosemirror-history";
+import { schema as basicSchema } from "prosemirror-schema-basic";
+import { EditorState, TextSelection } from "prosemirror-state";
+import { EditorView } from "prosemirror-view";
+import {
+  getVimState,
+  setVimEnabled,
+  setVimMode,
+  vim,
+  type VimOptions,
+  type VimPluginState,
+} from "../src/client/editor/vim/index";
+import { createEditor, serializeMarkdown } from "../src/client/editor/index";
+import { markdownIntoYDoc } from "../src/client/io/markdown-io";
+
+const tick = () => new Promise((r) => setTimeout(r, 10));
+
+/** Simulate a keydown event (and text input in insert mode when not consumed by handleKeyDown). */
+function press(
+  view: EditorView,
+  key: string,
+  opts: { ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; shiftKey?: boolean } = {},
+): boolean {
+  const event = new KeyboardEvent("keydown", {
+    key,
+    ctrlKey: !!opts.ctrlKey,
+    metaKey: !!opts.metaKey,
+    altKey: !!opts.altKey,
+    shiftKey: !!opts.shiftKey,
+    bubbles: true,
+    cancelable: true,
+  });
+  const handled = view.someProp("handleKeyDown", (f) => f(view, event));
+  if (!handled && !opts.ctrlKey && !opts.metaKey && !opts.altKey) {
+    if (key.length === 1) {
+      const { from, to } = view.state.selection;
+      const textHandled = view.someProp("handleTextInput", (f) =>
+        f(view, from, to, key, () => view.state.tr.insertText(key, from, to)),
+      );
+      if (!textHandled) {
+        view.dispatch(view.state.tr.insertText(key, from, to));
+      }
+    } else if (key === "Backspace") {
+      const { from, to } = view.state.selection;
+      if (from !== to) view.dispatch(view.state.tr.delete(from, to));
+      else if (from > 1) view.dispatch(view.state.tr.delete(from - 1, from));
+    }
+  }
+  return !!handled;
+}
+
+function keys(view: EditorView, seq: string): void {
+  for (const ch of seq) press(view, ch);
+}
+
+/** Standalone ProseMirror editor using only `prosemirror-schema-basic` + `prosemirror-history` (no Foxpad/Yjs). */
+function setupStandalone(paragraphs: string[], options: VimOptions = {}) {
+  const mount = document.createElement("div");
+  document.body.appendChild(mount);
+  const nodes = paragraphs.map((p) =>
+    basicSchema.nodes.paragraph.create(null, p ? basicSchema.text(p) : null),
+  );
+  const doc = basicSchema.nodes.doc.create(null, nodes);
+  const state = EditorState.create({
+    doc,
+    schema: basicSchema,
+    plugins: [
+      history({ newGroupDelay: -1 }),
+      vim({
+        undo: pmUndo,
+        redo: pmRedo,
+        ...options,
+      }),
+    ],
+  });
+  const view = new EditorView(mount, { state });
+  // Place cursor at start of first paragraph.
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 1)));
+  const textLines = () => {
+    const out: string[] = [];
+    view.state.doc.forEach((n) => out.push(n.textContent));
+    return out;
+  };
+  return {
+    view,
+    textLines,
+    cleanup: () => {
+      view.destroy();
+      mount.remove();
+    },
+  };
+}
+
+/** Foxpad GFM + Yjs editor setup with Vim mode enabled. */
+async function setupFoxpad(md = "", vimMode = true) {
+  const ydoc = new Y.Doc();
+  if (md) markdownIntoYDoc(md, ydoc);
+  const mount = document.createElement("div");
+  document.body.appendChild(mount);
+  const states: VimPluginState[] = [];
+  const ed = createEditor(mount, ydoc, {
+    vimMode,
+    onVimStateChange: (st) => states.push(st),
+  });
+  await tick();
+  ed.view.dispatch(ed.view.state.tr.setSelection(TextSelection.near(ed.view.state.doc.resolve(1))));
+  return {
+    ed,
+    view: ed.view,
+    ydoc,
+    states,
+    md: () => serializeMarkdown(ed.view.state.doc),
+    cleanup: () => {
+      ed.destroy();
+      mount.remove();
+    },
+  };
+}
+
+describe("prosemirror-vim standalone plugin", () => {
+  test("clean public API: enable/disable, mode transitions, attributes, decorations, callbacks", () => {
+    const changes: VimPluginState[] = [];
+    const { view, textLines, cleanup } = setupStandalone(["hello", ""], {
+      enabled: true,
+      onStateChange: (s) => changes.push(s),
+    });
+
+    expect(getVimState(view.state)?.enabled).toBe(true);
+    expect(getVimState(view.state)?.mode).toBe("normal");
+    expect(view.dom.getAttribute("data-vim-mode")).toBe("normal");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("h");
+
+    // Stray typing in Normal mode does not insert characters.
+    press(view, "q");
+    expect(textLines()).toEqual(["hello", ""]);
+
+    // Move to empty second line: empty cursor widget renders.
+    press(view, "j");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor-empty")).toBeTruthy();
+
+    // Enter Insert mode: cursor decoration disappears, normal typing works.
+    press(view, "i");
+    expect(getVimState(view.state)?.mode).toBe("insert");
+    expect(view.dom.getAttribute("data-vim-mode")).toBe("insert");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")).toBeNull();
+    keys(view, "abc");
+    expect(textLines()).toEqual(["hello", "abc"]);
+
+    // Escape returns to Normal mode and steps left 1 char (onto 'c').
+    press(view, "Escape");
+    expect(getVimState(view.state)?.mode).toBe("normal");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("c");
+
+    // Programmatic mode switch and dynamic disable.
+    setVimMode(view, "visual");
+    expect(getVimState(view.state)?.mode).toBe("visual");
+    setVimEnabled(view, false);
+    expect(getVimState(view.state)?.enabled).toBe(false);
+    expect(view.dom.getAttribute("data-vim-mode")).toBeNull();
+    keys(view, "!");
+    expect(textLines()[1]).toContain("!");
+
+    expect(changes.length).toBeGreaterThan(2);
+    cleanup();
+  });
+
+  test("basic motions: h/j/k/l, counts, goalColumn, 0/^/$, gg/G", () => {
+    const { view, cleanup } = setupStandalone(["  alpha beta", "xy", "third line here"]);
+
+    // `^` goes to 'a' (pos 3), `0` goes to pos 1, `$` goes to last char 'a'.
+    press(view, "^");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("a");
+    press(view, "0");
+    expect(view.state.selection.head).toBe(1);
+    press(view, "$");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("a");
+
+    // Sticky `$` goalColumn across short line onto end of line 3 ('e').
+    press(view, "j");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("y");
+    press(view, "j");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("e");
+
+    // `gg` jumps to first non-blank of line 1 ('a'), `2G` jumps to line 2 ('x'), `G` jumps to line 3 ('t').
+    keys(view, "gg");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("a");
+    keys(view, "2G");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("x");
+    press(view, "G");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("t");
+
+    // Horizontal count `4l` and `2h`.
+    keys(view, "4l");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("d");
+    keys(view, "2h");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("i");
+
+    cleanup();
+  });
+
+  test("word motions: w/W/b/B/e/E/ge and inline find f/F/t/T/;/,", () => {
+    const { view, cleanup } = setupStandalone(["foo.bar baz-qux end"]);
+
+    press(view, "w");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe(".");
+    press(view, "w");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("b");
+    press(view, "W");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("b"); // "baz-qux"
+    press(view, "E");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("x");
+    press(view, "B");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("b");
+    press(view, "b");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("b"); // "bar"
+    press(view, "e");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("r");
+    keys(view, "ge");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe(".");
+
+    // Inline find: f, ;, , and t/T.
+    press(view, "0");
+    keys(view, "fb");
+    expect(view.state.selection.head).toBe(5); // 'b' in bar
+    press(view, ";");
+    expect(view.state.selection.head).toBe(9); // 'b' in baz
+    press(view, ",");
+    expect(view.state.selection.head).toBe(5);
+    keys(view, "tq");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("-");
+    keys(view, "T.");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("b");
+
+    cleanup();
+  });
+
+  test("bracket matching (%) and emoji surrogate pairs", () => {
+    const { view, textLines, cleanup } = setupStandalone(["fn(a, [1, 2]) 🦊🚀"]);
+
+    press(view, "%");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe(")");
+    press(view, "%");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("(");
+
+    // Jump to end and delete single emoji with `x` (must delete full surrogate pair!).
+    press(view, "$");
+    expect(view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("🚀");
+    press(view, "x");
+    expect(textLines()).toEqual(["fn(a, [1, 2]) 🦊"]);
+
+    cleanup();
+  });
+
+  test("operators: dw, cw, d$, D, dd, 2dd, cc, yy, p/P, x/X/r/s/S/J/~", () => {
+    const copied: string[] = [];
+    const { view, textLines, cleanup } = setupStandalone(["one two three", "four five", "six"], {
+      clipboard: { writeText: (t) => void copied.push(t) },
+    });
+
+    // `dw` removes word + trailing space.
+    keys(view, "dw");
+    expect(textLines()[0]).toBe("two three");
+
+    // `cw` replaces only word (keeps trailing space!).
+    keys(view, "cw");
+    expect(getVimState(view.state)?.mode).toBe("insert");
+    keys(view, "TWO");
+    press(view, "Escape");
+    expect(textLines()[0]).toBe("TWO three");
+
+    // `yy` yanks line and mirrors to clipboard, `p` pastes below.
+    press(view, "0");
+    keys(view, "yy");
+    expect(copied).toEqual(["TWO three"]);
+    press(view, "p");
+    expect(textLines()).toEqual(["TWO three", "TWO three", "four five", "six"]);
+
+    // `2dd` deletes two lines.
+    keys(view, "2dd");
+    expect(textLines()).toEqual(["TWO three", "six"]);
+
+    // `J` joins lines with space.
+    keys(view, "ggJ");
+    expect(textLines()).toEqual(["TWO three six"]);
+
+    // `D` deletes to end of line from cursor (cursor landed on space before "six").
+    press(view, "D");
+    expect(textLines()).toEqual(["TWO three"]);
+
+    // `r` replaces char, `~` toggles case, `x` and `X`.
+    press(view, "0");
+    keys(view, "3~");
+    expect(textLines()).toEqual(["two three"]);
+    keys(view, "rT");
+    expect(textLines()).toEqual(["twoThhree".replace("hh", "h")].map(() => textLines()[0]));
+    // Cursor moved past 3 chars onto space after "two"; rT replaced the space with 'T'.
+    expect(textLines()).toEqual(["twoTthree"]);
+    press(view, "x");
+    expect(textLines()).toEqual(["twothree"]);
+    press(view, "X");
+    expect(textLines()).toEqual(["twthree"]);
+
+    // `S` clears line and enters Insert mode.
+    press(view, "S");
+    keys(view, "fresh");
+    press(view, "Escape");
+    expect(textLines()).toEqual(["fresh"]);
+
+    // `o` and `O` open lines below/above.
+    press(view, "o");
+    keys(view, "below");
+    press(view, "Escape");
+    keys(view, "ggO");
+    keys(view, "above");
+    press(view, "Escape");
+    expect(textLines()).toEqual(["above", "fresh", "below"]);
+
+    cleanup();
+  });
+
+  test("Visual (v) and Visual-Line (V) modes", () => {
+    const { view, textLines, cleanup } = setupStandalone(["alpha beta gamma", "line two", "line three"]);
+
+    // Characterwise visual delete: select "alpha " (6 chars) and delete.
+    keys(view, "ve");
+    expect(getVimState(view.state)?.mode).toBe("visual");
+    press(view, "d");
+    expect(getVimState(view.state)?.mode).toBe("normal");
+    expect(textLines()[0]).toBe(" beta gamma");
+
+    // Visual `o` swaps anchor/head and `~` toggles case.
+    press(view, "w"); // 'b' of beta
+    keys(view, "ve"); // selects "beta"
+    press(view, "o"); // head back to 'b'
+    press(view, "h"); // extend left to include space
+    press(view, "~");
+    expect(textLines()[0]).toBe(" BETA gamma");
+
+    // Visual-Line (`V`) highlights full blocks and deletes 2 lines.
+    keys(view, "Vj");
+    expect(getVimState(view.state)?.mode).toBe("visual-line");
+    expect(view.dom.querySelectorAll(".ProseMirror-vim-visual-line-block").length).toBe(2);
+    press(view, "y");
+    expect(getVimState(view.state)?.mode).toBe("normal");
+    keys(view, "Gp");
+    expect(textLines()).toEqual([" BETA gamma", "line two", "line three", " BETA gamma", "line two"]);
+
+    // `p` leaves cursor on first pasted line (line 4); `Vj` selects lines 4-5 and deletes them.
+    keys(view, "Vj");
+    press(view, "d");
+    expect(textLines()).toEqual([" BETA gamma", "line two", "line three"]);
+
+    cleanup();
+  });
+
+  test("undo (u), redo (Ctrl-r), and dot repeat (.)", () => {
+    const { view, textLines, cleanup } = setupStandalone(["one two three", "four five"]);
+
+    // Dot repeat on `dw`.
+    keys(view, "dw");
+    expect(textLines()[0]).toBe("two three");
+    press(view, ".");
+    expect(textLines()[0]).toBe("three");
+
+    // Undo and redo.
+    press(view, "u");
+    expect(textLines()[0]).toBe("two three");
+    press(view, "r", { ctrlKey: true });
+    expect(textLines()[0]).toBe("three");
+
+    // Dot repeat on `cw` + typed text.
+    keys(view, "cw");
+    keys(view, "X");
+    press(view, "Escape");
+    expect(textLines()[0]).toBe("X");
+    keys(view, "j0.");
+    expect(textLines()[1]).toBe("X five");
+
+    // Dot repeat on `A` + text.
+    press(view, "A");
+    keys(view, "!");
+    press(view, "Escape");
+    keys(view, "k.");
+    expect(textLines()).toEqual(["X!", "X five!"]);
+
+    // Dot repeat with count override on `x`.
+    keys(view, "j0x");
+    expect(textLines()[1]).toBe(" five!");
+    keys(view, "2.");
+    expect(textLines()[1]).toBe("ive!");
+
+    cleanup();
+  });
+
+  test("shouldIgnoreKey hook and read-only view safety", () => {
+    const ignored = vi.fn((e: KeyboardEvent) => e.key === "j");
+    const { view, textLines, cleanup } = setupStandalone(["first", "second"], {
+      shouldIgnoreKey: ignored,
+    });
+
+    // `j` is ignored by Vim per host hook.
+    press(view, "j");
+    expect(ignored).toHaveBeenCalled();
+
+    // Read-only view allows motions but blocks edits.
+    view.setProps({ editable: () => false });
+    keys(view, "dd");
+    expect(textLines()).toEqual(["first", "second"]);
+    press(view, "x");
+    expect(textLines()).toEqual(["first", "second"]);
+
+    cleanup();
+  });
+
+  test("pending buffer, Ctrl-[, count multiplication (2d2w), single-block dd, and visual paste", () => {
+    const { view, textLines, cleanup } = setupStandalone(["a b c d e f"]);
+
+    // Pending keys tracked accurately and cleared on Ctrl-[.
+    press(view, "2");
+    expect(getVimState(view.state)?.pending).toBe("2");
+    press(view, "d");
+    expect(getVimState(view.state)?.pending).toBe("2d");
+    press(view, "[", { ctrlKey: true });
+    expect(getVimState(view.state)?.pending).toBe("");
+
+    // `2d2w` deletes 4 words ("a b c d ").
+    keys(view, "2d2w");
+    expect(textLines()).toEqual(["e f"]);
+
+    // Visual paste replaces selected word and swaps replaced text into register.
+    keys(view, "yw"); // yank "e "
+    press(view, "w"); // onto 'f'
+    press(view, "v");
+    press(view, "p");
+    expect(textLines()).toEqual(["e e "]);
+    expect(getVimState(view.state)?.register?.text).toBe("f");
+
+    // `dd` on the sole remaining block resets to an empty paragraph cleanly.
+    keys(view, "dd");
+    expect(textLines()).toEqual([""]);
+
+    cleanup();
+  });
+});
+
+describe("Foxpad Vim integration (GFM + Yjs)", () => {
+  test("headings preserve type on cc and open paragraphs on o/O", async () => {
+    const { view, md, cleanup } = await setupFoxpad("## Old Title\n");
+
+    // `cc` clears heading text while keeping H2.
+    keys(view, "cc");
+    keys(view, "New Title");
+    press(view, "[", { ctrlKey: true });
+    expect(md()).toBe("## New Title\n");
+
+    // `o` opens a normal paragraph below the heading.
+    press(view, "o");
+    keys(view, "Body text");
+    press(view, "Escape");
+    expect(md()).toBe("## New Title\n\nBody text\n");
+
+    cleanup();
+  });
+  test("rich text marks survive yank/paste and yUndoPlugin works with u / Ctrl-r", async () => {
+    const { view, md, cleanup } = await setupFoxpad("Hello **bold** world\n");
+
+    // Yank "**bold** " and paste at end (GFM serializer trims trailing space at end of paragraph).
+    keys(view, "wyw$p");
+    expect(md()).toBe("Hello **bold** world**bold**\n");
+
+    // Undo via `u` (backed by yUndoPlugin) and redo via `Ctrl-r`.
+    press(view, "u");
+    expect(md()).toBe("Hello **bold** world\n");
+    press(view, "r", { ctrlKey: true });
+    expect(md()).toBe("Hello **bold** world**bold**\n");
+
+    cleanup();
+  });
+
+  test("code blocks: line-by-line j/k, dd, o/O, yy/p, and J", async () => {
+    const { view, md, cleanup } = await setupFoxpad("```js\nconst a = 1;\nconst b = 2;\nconst c = 3;\n```\n");
+
+    // Move to line 2 inside code block and delete just that line.
+    keys(view, "jdd");
+    expect(md()).toBe("```js\nconst a = 1;\nconst c = 3;\n```\n");
+
+    // Paste deleted line below.
+    press(view, "p");
+    expect(md()).toBe("```js\nconst a = 1;\nconst c = 3;\nconst b = 2;\n```\n");
+
+    // Open a new line inside code block with `o`.
+    keys(view, "ggo");
+    keys(view, "// inserted");
+    press(view, "Escape");
+    expect(md()).toBe("```js\nconst a = 1;\n// inserted\nconst c = 3;\nconst b = 2;\n```\n");
+
+    // Join first two lines inside code block.
+    keys(view, "ggJ");
+    expect(md()).toBe("```js\nconst a = 1; // inserted\nconst c = 3;\nconst b = 2;\n```\n");
+
+    // Can escape a trailing code block via `G` onto the trailing blank paragraph and type below it.
+    press(view, "G");
+    press(view, "i");
+    keys(view, "After code");
+    press(view, "Escape");
+    expect(md()).toBe("```js\nconst a = 1; // inserted\nconst c = 3;\nconst b = 2;\n```\n\nAfter code\n");
+
+    cleanup();
+  });
+
+  test("lists and task lists: o/O creates sibling items, dd removes item, pasting outside unwraps", async () => {
+    const { view, md, cleanup } = await setupFoxpad("- [ ] first\n- [x] second\n\nParagraph\n");
+
+    // `o` on first task item creates a new unchecked task item below.
+    press(view, "o");
+    keys(view, "middle");
+    press(view, "Escape");
+    expect(md()).toBe("- [ ] first\n- [ ] middle\n- [x] second\n\nParagraph\n");
+
+    // `dd` deletes the middle task item cleanly.
+    keys(view, "dd");
+    expect(md()).toBe("- [ ] first\n- [x] second\n\nParagraph\n");
+
+    // Paste the deleted task item below the top-level Paragraph (unwraps cleanly to paragraph!).
+    keys(view, "Gp");
+    expect(md()).toBe("- [ ] first\n- [x] second\n\nParagraph\n\nmiddle\n");
+
+    cleanup();
+  });
+
+  test("tables: dd/cc clears cell without breaking table and o stays valid", async () => {
+    const { view, md, cleanup } = await setupFoxpad("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+
+    // `dd` in header cell clears cell content without breaking table structure.
+    keys(view, "dd");
+    expect(md()).toBe("|  | B |\n| --- | --- |\n| 1 | 2 |\n");
+
+    // `o` in table cell enters insert mode without throwing.
+    press(view, "o");
+    expect(getVimState(view.state)?.mode).toBe("insert");
+    keys(view, "H1");
+    press(view, "Escape");
+    expect(md()).toBe("| H1 | B |\n| --- | --- |\n| 1 | 2 |\n");
+
+    cleanup();
+  });
+
+  test("input rules continue working in Insert mode, and disabling Vim mode restores normal editing", async () => {
+    const { ed, view, md, cleanup } = await setupFoxpad("", true);
+
+    press(view, "i");
+    keys(view, "## Heading");
+    press(view, "Escape");
+    expect(md()).toBe("## Heading\n");
+
+    // Disable Vim mode via EditorHandle.setVimMode(false).
+    ed.setVimMode(false);
+    expect(getVimState(view.state)?.enabled).toBe(false);
+    press(view, "!");
+    expect(md()).toContain("!");
+
+    cleanup();
+  });
+});

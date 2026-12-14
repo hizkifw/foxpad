@@ -32,6 +32,7 @@ import type { EditorView, NodeView } from "prosemirror-view";
 import type * as Y from "yjs";
 import { redo, undo, ySyncPlugin, yUndoPlugin } from "y-prosemirror";
 import { cleanLanguage } from "./schema";
+import { vim, type VimOptions } from "./vim/index";
 
 /** Fired (bubbling, on view.dom) when the user asks to edit a link (Mod-k). detail: { view } */
 export const LINK_REQUEST_EVENT = "fp:link-request";
@@ -522,6 +523,170 @@ export class TaskItemView implements NodeView {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Code block NodeView (editable language label)
+// ---------------------------------------------------------------------------------------------
+
+export class CodeBlockView implements NodeView {
+  dom: HTMLDivElement;
+  contentDOM: HTMLElement;
+  private pre: HTMLPreElement;
+  private input: HTMLInputElement;
+  private editing = false;
+
+  constructor(
+    private node: PMNode,
+    private view: EditorView,
+    private getPos: () => number | undefined,
+  ) {
+    const doc = view.dom.ownerDocument;
+    this.dom = doc.createElement("div");
+    this.dom.className = "fp-code-wrap";
+
+    this.pre = doc.createElement("pre");
+    this.pre.className = "fp-code-block";
+    this.contentDOM = doc.createElement("code");
+    this.pre.appendChild(this.contentDOM);
+
+    this.input = doc.createElement("input");
+    this.input.type = "text";
+    this.input.className = "fp-code-lang";
+    this.input.placeholder = "plain text";
+    this.input.setAttribute("aria-label", "Code block language");
+    this.input.spellcheck = false;
+    this.input.autocomplete = "off";
+
+    this.input.addEventListener("focus", () => {
+      if (!this.view.editable) {
+        this.input.blur();
+        return;
+      }
+      this.editing = true;
+      this.input.select();
+    });
+    this.input.addEventListener("input", () => this.autosize());
+    this.input.addEventListener("blur", () => {
+      if (!this.editing) return;
+      this.editing = false;
+      this.commit();
+    });
+    this.input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.editing = false;
+        this.commit();
+        this.focusCode();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        this.editing = false;
+        this.syncInput();
+        this.focusCode();
+      }
+    });
+
+    this.dom.append(this.pre, this.input);
+    this.sync();
+  }
+
+  private sync(): void {
+    const lang = (this.node.attrs.language as string | null) || null;
+    if (lang) {
+      this.pre.setAttribute("data-language", lang);
+      this.contentDOM.className = `language-${lang}`;
+    } else {
+      this.pre.removeAttribute("data-language");
+      this.contentDOM.className = "";
+    }
+    this.dom.classList.toggle("fp-has-lang", !!lang);
+    this.input.readOnly = !this.view.editable;
+    if (!this.editing) this.syncInput();
+  }
+
+  private syncInput(): void {
+    this.input.value = (this.node.attrs.language as string | null) ?? "";
+    this.autosize();
+  }
+
+  private autosize(): void {
+    const len = (this.input.value || this.input.placeholder).length;
+    this.input.size = Math.max(2, Math.min(len, 24));
+  }
+
+  private commit(): void {
+    if (!this.view.editable) return;
+    const pos = this.getPos();
+    if (pos == null) return;
+    const node = this.view.state.doc.nodeAt(pos);
+    if (!node || node.type !== this.node.type) return;
+    const next = cleanLanguage(this.input.value);
+    if ((node.attrs.language ?? null) !== next) {
+      this.view.dispatch(this.view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, language: next }));
+    }
+    this.syncInput();
+  }
+
+  private focusCode(): void {
+    const pos = this.getPos();
+    if (pos != null) {
+      const target = Math.min(pos + 1, this.view.state.doc.content.size);
+      this.view.dispatch(this.view.state.tr.setSelection(TextSelection.near(this.view.state.doc.resolve(target))));
+    }
+    this.view.focus();
+  }
+
+  update(node: PMNode): boolean {
+    if (node.type !== this.node.type) return false;
+    this.node = node;
+    this.sync();
+    return true;
+  }
+
+  stopEvent(event: Event): boolean {
+    return event.target === this.input;
+  }
+
+  ignoreMutation(mutation: MutationRecord | { type: "selection"; target: Node }): boolean {
+    if (mutation.type === "selection") return false;
+    return !this.contentDOM.contains(mutation.target);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trailing paragraph (prevents getting trapped inside a trailing code block / table / quote / hr)
+// ---------------------------------------------------------------------------------------------
+
+const TRAILING_TRAP_TYPES = new Set(["code_block", "table", "blockquote", "horizontal_rule"]);
+const trailingParagraphKey = new PluginKey("fp-trailing-paragraph");
+
+export function trailingParagraphPlugin(schema: Schema): Plugin {
+  const needsTrailing = (doc: PMNode): boolean => {
+    const last = doc.lastChild;
+    return !!last && TRAILING_TRAP_TYPES.has(last.type.name);
+  };
+  return new Plugin({
+    key: trailingParagraphKey,
+    appendTransaction(transactions, _oldState, newState) {
+      if (!transactions.some((tr) => tr.docChanged)) return null;
+      if (!needsTrailing(newState.doc)) return null;
+      return newState.tr
+        .insert(newState.doc.content.size, schema.nodes.paragraph.create())
+        .setMeta("addToHistory", false);
+    },
+    view(editorView) {
+      queueMicrotask(() => {
+        if (editorView.isDestroyed || !editorView.editable) return;
+        if (!needsTrailing(editorView.state.doc)) return;
+        editorView.dispatch(
+          editorView.state.tr
+            .insert(editorView.state.doc.content.size, schema.nodes.paragraph.create())
+            .setMeta("addToHistory", false),
+        );
+      });
+      return {};
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
 // Assembly
 // ---------------------------------------------------------------------------------------------
 
@@ -541,11 +706,12 @@ function updateEventPlugin(): Plugin {
   });
 }
 
-export function taskItemPlugin(): Plugin {
+export function nodeViewsPlugin(): Plugin {
   return new Plugin({
     props: {
       nodeViews: {
         task_item: (node, view, getPos) => new TaskItemView(node, view, getPos),
+        code_block: (node, view, getPos) => new CodeBlockView(node, view, getPos),
       },
     },
   });
@@ -555,17 +721,24 @@ export function taskItemPlugin(): Plugin {
  * All editor plugins. `fragment` is the Y.XmlFragment the editor is bound to; pass null for a
  * standalone (non-collaborative) editor, in which case undo/redo bindings are inert.
  */
-export function buildPlugins(schema: Schema, fragment: Y.XmlFragment | null): Plugin[] {
+export function buildPlugins(schema: Schema, fragment: Y.XmlFragment | null, vimOptions?: VimOptions): Plugin[] {
   const plugins: Plugin[] = [];
   if (fragment) plugins.push(ySyncPlugin(fragment), yUndoPlugin());
   plugins.push(
+    vim({
+      enabled: false,
+      undo: undoCmd,
+      redo: redoCmd,
+      ...vimOptions,
+    }),
     buildInputRules(schema),
     ...buildKeymaps(schema),
     dropCursor({ class: "fp-dropcursor" }),
     gapCursor(),
     columnResizing({ cellMinWidth: 48 }),
     tableEditing(),
-    taskItemPlugin(),
+    nodeViewsPlugin(),
+    trailingParagraphPlugin(schema),
     updateEventPlugin(),
   );
   return plugins;
