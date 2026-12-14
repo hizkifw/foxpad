@@ -39,7 +39,7 @@ function foxpadServiceWorker(): Plugin {
       for (const file of listFiles(publicDir).sort()) {
         const rel = relative(publicDir, file).split("\\").join("/");
         if (rel === "sw.js" || rel === "_headers" || rel === "_redirects") continue;
-        if (rel.startsWith("og-")) continue; // link-preview images are for crawlers; don't download them into every client
+        if (rel === "robots.txt" || rel.startsWith("og-")) continue; // crawler-facing files; don't download them into every client
         hash.update(rel);
         hash.update(readFileSync(file));
         urls.add(`/${rel}`);

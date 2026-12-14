@@ -1,0 +1,8 @@
+# Foxpad — offline-first Markdown editor with E2EE sync and publishing.
+# Public pages (/p/:slug) are indexable via their own meta tags.
+# Private share viewers (/s/:slug) are noindex and decrypt only in the browser.
+
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /s/
