@@ -7,6 +7,7 @@ import { EditorView } from "prosemirror-view";
 import type * as Y from "yjs";
 import { FRAGMENT_NAME } from "../io/markdown-io";
 import { parseMarkdown } from "./markdown";
+import { isAutoPunctuationEnabled, setAutoPunctuationEnabled } from "./auto-punctuation";
 import { buildPlugins } from "./plugins";
 import { schema } from "./schema";
 import { getVimState, setVimEnabled, setVimMode, type VimMode, type VimPluginState } from "./vim/index";
@@ -15,17 +16,21 @@ export { schema } from "./schema";
 export { parseMarkdown, serializeMarkdown } from "./markdown";
 export { EDITOR_UPDATE_EVENT, LINK_REQUEST_EVENT } from "./plugins";
 export { getVimState, setVimEnabled, setVimMode };
+export { isAutoPunctuationEnabled, setAutoPunctuationEnabled };
 export type { VimMode, VimPluginState };
 
 export interface EditorOptions {
   onChange?: () => void;
   vimMode?: boolean;
   onVimStateChange?: (state: VimPluginState) => void;
+  /** Initial state of Auto Punctuation Formatting (smart quotes, dashes, arrows...). Default false. */
+  autoPunctuation?: boolean;
 }
 
 export interface EditorHandle {
   view: EditorView;
   setVimMode(enabled: boolean): void;
+  setAutoPunctuation(enabled: boolean): void;
   destroy(): void;
   focus(): void;
 }
@@ -84,13 +89,18 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOption
   const fragment = ydoc.getXmlFragment(FRAGMENT_NAME);
   const state = EditorState.create({
     schema,
-    plugins: buildPlugins(schema, fragment, {
-      enabled: !!opts.vimMode,
-      onStateChange: opts.onVimStateChange ? (st) => opts.onVimStateChange?.(st) : undefined,
-      clipboard: {
-        writeText: (text) => (typeof navigator !== "undefined" ? navigator.clipboard?.writeText(text) : undefined),
+    plugins: buildPlugins(
+      schema,
+      fragment,
+      {
+        enabled: !!opts.vimMode,
+        onStateChange: opts.onVimStateChange ? (st) => opts.onVimStateChange?.(st) : undefined,
+        clipboard: {
+          writeText: (text) => (typeof navigator !== "undefined" ? navigator.clipboard?.writeText(text) : undefined),
+        },
       },
-    }),
+      !!opts.autoPunctuation,
+    ),
   });
 
   const view: EditorView = new EditorView(mount, {
@@ -136,6 +146,7 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOption
   return {
     view,
     setVimMode: (enabled) => setVimEnabled(view, enabled),
+    setAutoPunctuation: (enabled) => setAutoPunctuationEnabled(view, enabled),
     focus: () => view.focus(),
     destroy: () => view.destroy(),
   };

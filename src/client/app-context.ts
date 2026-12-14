@@ -42,6 +42,7 @@ export interface AppContext {
   setTheme(t: Theme): void;
   setFont(f: FontChoice): void;
   setVimMode(on: boolean): void;
+  setAutoPunctuation(on: boolean): void;
   /** Small non-blocking notification in a corner. */
   toast(message: string): void;
 }

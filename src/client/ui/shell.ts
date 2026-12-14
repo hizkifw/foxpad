@@ -46,6 +46,7 @@ export interface Shell extends AppContext {
   toggleSidebar(force?: boolean): void;
   toggleTheme(): void;
   toggleVimMode(): void;
+  toggleAutoPunctuation(): void;
   openSettings(): void;
   openPublish(id: string): void;
   openPalette(): void;

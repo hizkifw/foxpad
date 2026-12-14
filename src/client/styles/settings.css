@@ -86,6 +86,9 @@
   accent-color: var(--fp-accent);
   cursor: pointer;
 }
+.fp-toggle + .fp-toggle {
+  margin-top: 0.75rem;
+}
 
 /* Sync status */
 .fp-sync-status {

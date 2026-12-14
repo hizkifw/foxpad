@@ -296,6 +296,7 @@ const marks: Record<string, MarkSpec> = {
   },
 
   code: {
+    code: true,
     parseDOM: [
       { tag: "code" },
       { tag: "kbd" },

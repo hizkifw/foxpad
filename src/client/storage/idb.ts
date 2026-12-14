@@ -10,6 +10,7 @@ export interface MetaRecord {
   theme?: "system" | "light" | "dark";
   font?: "sans" | "serif" | "system";
   vimMode?: boolean;
+  autoPunctuation?: boolean;
   activeDocId?: string;
   sidebarCollapsed?: boolean;
   /** Doc ids collapsed in the sidebar tree (device-local UI preference). */

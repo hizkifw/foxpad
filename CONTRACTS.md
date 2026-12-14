@@ -230,3 +230,15 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
   after a 3 s grace period (variant `warn`); cleared on `"synced"` / `"local"`. A user dismissal holds until the
   failure escalates or sync recovers and fails again. Toasts gained `persistent`, `variant` (`fp-toast-warn` /
   `fp-toast-error`) and `onDismiss` (`ToastOptions`), and return a `ToastHandle`.
+
+## Auto punctuation (opt-in typography)
+
+- `MetaRecord.autoPunctuation?: boolean` — device-local, default `false` (undefined ⇒ off); kept across vault resets
+  like `vimMode`. Settings → Editor toggle `#fp-auto-punctuation`; palette “Toggle auto punctuation”
+  (`Shell.toggleAutoPunctuation()`, toasts the new state); `AppContext.setAutoPunctuation(on)` applies it to the open
+  editor and persists it.
+- `EditorOptions.autoPunctuation?: boolean` (passed to `createEditor`) and `EditorHandle.setAutoPunctuation(enabled)`
+  (runtime toggle, no editor rebuild).
+- `src/client/editor/auto-punctuation.ts`: the input rules — curly quotes/apostrophes, `--` → en dash, `---` → em dash,
+  `...` → ellipsis, arrows and symbols. Never inside code blocks or inline code; Backspace right after a replacement
+  undoes it.

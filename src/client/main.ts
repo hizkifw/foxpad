@@ -215,6 +215,7 @@ async function boot(
   applyTheme(meta.theme ?? "system");
   applyFont(meta.font ?? "sans");
   let vimEnabled = !!meta.vimMode;
+  let autoPunctuationEnabled = !!meta.autoPunctuation;
 
   const vaultKey = fromBase64Url(storedKey);
   const keys = await deriveVaultKeys(vaultKey);
@@ -583,6 +584,7 @@ async function boot(
     const editor = createEditor(editorMount, ydoc, {
       onChange: scheduleAutoTitle,
       vimMode: vimEnabled,
+      autoPunctuation: autoPunctuationEnabled,
       onVimStateChange: (st) => {
         pendingVimState = st;
         renderVimStatus(st);
@@ -813,6 +815,11 @@ async function boot(
       if (!on) renderVimStatus(null);
       writeMeta({ vimMode: on });
     },
+    setAutoPunctuation(on) {
+      autoPunctuationEnabled = on;
+      current?.editor.setAutoPunctuation(on);
+      writeMeta({ autoPunctuation: on });
+    },
     toast,
     async newDoc(parentId) {
       const targetParent = parentId ?? null;
@@ -964,6 +971,11 @@ async function boot(
       shell.setVimMode(next);
       toast(next ? "Vim mode on." : "Vim mode off.");
     },
+    toggleAutoPunctuation() {
+      const next = !autoPunctuationEnabled;
+      shell.setAutoPunctuation(next);
+      toast(next ? "Auto punctuation on." : "Auto punctuation off.");
+    },
     openSettings: () => void loadSettings().then((m) => m.openSettings(shell), onLoadError),
     openPublish: (id) => void loadSettings().then((m) => m.openPublishDialog(shell, id), onLoadError),
     openPalette: () => palette.open(),
@@ -985,6 +997,12 @@ async function boot(
   registerCommand({ id: "sidebar", title: "Toggle sidebar", shortcut: `${MOD}\\`, run: () => toggleSidebar() });
   registerCommand({ id: "theme", title: "Toggle theme", keywords: "dark light appearance mode", run: () => shell.toggleTheme() });
   registerCommand({ id: "vim", title: "Toggle Vim mode", keywords: "vim modal keybindings normal insert visual editor", run: () => shell.toggleVimMode() });
+  registerCommand({
+    id: "auto-punctuation",
+    title: "Toggle auto punctuation",
+    keywords: "smart quotes curly dashes em en ellipsis arrows typography google docs",
+    run: () => shell.toggleAutoPunctuation(),
+  });
   registerCommand({ id: "search", title: "Search documents", keywords: "find filter sidebar", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
   registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });
   registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });

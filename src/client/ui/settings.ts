@@ -57,6 +57,7 @@ function keptPrefs(meta: MetaRecord): Partial<MetaRecord> {
   if (meta.theme) keep.theme = meta.theme;
   if (meta.font) keep.font = meta.font;
   if (meta.vimMode !== undefined) keep.vimMode = meta.vimMode;
+  if (meta.autoPunctuation !== undefined) keep.autoPunctuation = meta.autoPunctuation;
   if (meta.sidebarCollapsed !== undefined) keep.sidebarCollapsed = meta.sidebarCollapsed;
   return keep;
 }
@@ -334,10 +335,13 @@ function appearanceSection(app: AppContext): HTMLElement {
 function editorSection(app: AppContext): HTMLElement {
   const input = h("input", { type: "checkbox", id: "fp-vim-mode" });
   input.addEventListener("change", () => app.setVimMode(input.checked));
+  const punctInput = h("input", { type: "checkbox", id: "fp-auto-punctuation" });
+  punctInput.addEventListener("change", () => app.setAutoPunctuation(punctInput.checked));
   void app.db
     .getMeta()
     .then((m) => {
       input.checked = !!m.vimMode;
+      punctInput.checked = !!m.autoPunctuation;
     })
     .catch(() => undefined);
   const label = h(
@@ -355,7 +359,22 @@ function editorSection(app: AppContext): HTMLElement {
       }),
     ),
   );
-  return section("Editor", label);
+  const punctLabel = h(
+    "label",
+    { class: "fp-toggle", for: "fp-auto-punctuation" },
+    punctInput,
+    h(
+      "span",
+      {},
+      h("strong", { text: "Auto punctuation" }),
+      h("br"),
+      h("span", {
+        class: "fp-muted",
+        text: "Replace straight quotes with curly quotes, -- / --- with en / em dashes, ... with ellipses, arrows, and symbols outside code. Press Backspace to undo.",
+      }),
+    ),
+  );
+  return section("Editor", label, punctLabel);
 }
 
 /* ---------------- Sync & devices ---------------- */

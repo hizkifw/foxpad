@@ -31,6 +31,7 @@ import { findWrapping } from "prosemirror-transform";
 import type { EditorView, NodeView } from "prosemirror-view";
 import type * as Y from "yjs";
 import { redo, undo, ySyncPlugin, yUndoPlugin } from "y-prosemirror";
+import { autoPunctuationPlugins } from "./auto-punctuation";
 import { cleanLanguage } from "./schema";
 import { vim, type VimOptions } from "./vim/index";
 
@@ -720,8 +721,14 @@ export function nodeViewsPlugin(): Plugin {
 /**
  * All editor plugins. `fragment` is the Y.XmlFragment the editor is bound to; pass null for a
  * standalone (non-collaborative) editor, in which case undo/redo bindings are inert.
+ * `autoPunctuation` sets the initial state of Auto Punctuation Formatting (off by default).
  */
-export function buildPlugins(schema: Schema, fragment: Y.XmlFragment | null, vimOptions?: VimOptions): Plugin[] {
+export function buildPlugins(
+  schema: Schema,
+  fragment: Y.XmlFragment | null,
+  vimOptions?: VimOptions,
+  autoPunctuation = false,
+): Plugin[] {
   const plugins: Plugin[] = [];
   if (fragment) plugins.push(ySyncPlugin(fragment), yUndoPlugin());
   plugins.push(
@@ -732,6 +739,7 @@ export function buildPlugins(schema: Schema, fragment: Y.XmlFragment | null, vim
       ...vimOptions,
     }),
     buildInputRules(schema),
+    ...autoPunctuationPlugins(autoPunctuation),
     ...buildKeymaps(schema),
     dropCursor({ class: "fp-dropcursor" }),
     gapCursor(),

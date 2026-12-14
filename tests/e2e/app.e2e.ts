@@ -804,6 +804,47 @@ async function phase1(): Promise<void> {
     eq((await editorText(p)).trim(), "subtask body", "Subtask content after reload");
   });
 
+  await scenario("auto punctuation: off by default, Settings toggle, skips code blocks, persists across reload", async () => {
+    const RAW = `"hello" it's a--b a---b ... ->`;
+    const toggle = p.locator("#fp-auto-punctuation");
+    const ed = editor(p);
+    await newDoc(p, "Punct", RAW);
+    await until(async () => (await editorText(p)).trim() === RAW, "raw ASCII while auto punctuation is off");
+
+    await openSyncSettings(p);
+    eq(await toggle.isChecked(), false, "auto punctuation unchecked by default");
+    await toggle.check();
+    await p.keyboard.press("Escape");
+    await until(async () => (await p.locator(".fp-settings").count()) === 0, "Settings closed");
+
+    await ed.locator("p").last().click();
+    await p.keyboard.press("End");
+    await p.keyboard.press("Enter");
+    await p.keyboard.type(`"hello" it's 10--20 wait---really wait... a->b (c)`);
+    await until(async () => (await editorText(p)).includes("©"), "typed line converted");
+    const text = await editorText(p);
+    for (const frag of ["“hello”", "it’s", "10–20", "wait—really", "wait…", "a→b", "©"])
+      assert(text.includes(frag), `editor lacks ${JSON.stringify(frag)}:\n${text}`);
+    assert(text.includes(RAW), `earlier raw line rewritten:\n${text}`);
+
+    await p.keyboard.press("Enter");
+    await p.keyboard.type("```js ");
+    await until(async () => (await ed.locator("pre.fp-code-block").count()) === 1, "code block created");
+    const CODE = `"raw" a--b a---b -> !=`;
+    await p.keyboard.type(CODE);
+    await until(async () => (await ed.locator("pre.fp-code-block").innerText()).trim() === CODE, "code block stays raw ASCII");
+
+    await p.waitForTimeout(800); // debounced persistence
+    await p.reload();
+    await p.waitForSelector("#fp-editor .ProseMirror");
+    await openSyncSettings(p);
+    await until(() => toggle.isChecked(), "auto punctuation still on after reload");
+    await toggle.uncheck();
+    await until(async () => !(await toggle.isChecked()), "auto punctuation turned off");
+    await p.keyboard.press("Escape");
+    await until(async () => (await p.locator(".fp-settings").count()) === 0, "Settings closed");
+  });
+
   await scenario("phase 1 never contacted the sync relay", async () => {
     assertNoSync(ctx, "phase 1");
   });
