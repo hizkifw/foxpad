@@ -576,9 +576,10 @@ async function boot(
   const editorMount = $("fp-editor");
   const statusBar = createStatusBar($("fp-statusbar"));
   const vimStatusEl = h("div", { id: "fp-vim-status", class: "fp-vim-status", role: "status", "aria-live": "polite" });
-  const vimIndicator = statusBar.add({ key: "vim", el: vimStatusEl });
+  // Indicators start hidden so the empty bar never flashes before the first document opens.
+  const vimIndicator = statusBar.add({ key: "vim", el: vimStatusEl, visible: false });
   const wordCountEl = h("div", { id: "fp-word-count-indicator", class: "fp-word-count", role: "status", "aria-live": "off" });
-  const wordCountIndicator = statusBar.add({ key: "word-count", el: wordCountEl, align: "end" });
+  const wordCountIndicator = statusBar.add({ key: "word-count", el: wordCountEl, align: "end", visible: false });
   const emptyEl = $("fp-empty");
   const emptyText = $("fp-empty-text");
   const shareBtn = $<HTMLButtonElement>("fp-share-btn");
