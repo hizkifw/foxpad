@@ -29,10 +29,23 @@ function foxpadServiceWorker(): Plugin {
     async generateBundle(_opts, bundle) {
       const hash = createHash("sha256");
       const urls = new Set<string>(["/"]);
+      const appCss = new Set<string>();
+      const viewerOnly = new Set<string>(["viewer.html"]);
+      for (const [, out] of Object.entries(bundle)) {
+        if (out.type !== "chunk") continue;
+        const css = (out as { viteMetadata?: { importedCss?: Set<string> } }).viteMetadata?.importedCss;
+        if (out.isEntry && out.name === "viewer") {
+          viewerOnly.add(out.fileName);
+          if (css) for (const c of css) viewerOnly.add(c);
+        } else if (css) {
+          for (const c of css) appCss.add(c);
+        }
+      }
+      for (const c of appCss) viewerOnly.delete(c);
       for (const [fileName, out] of Object.entries(bundle).sort(([a], [b]) => a.localeCompare(b))) {
         hash.update(fileName);
         hash.update(out.type === "chunk" ? out.code : out.source);
-        if (fileName.endsWith(".map") || fileName === "viewer.html" || fileName.startsWith(".vite/")) continue;
+        if (fileName.endsWith(".map") || viewerOnly.has(fileName) || fileName.startsWith(".vite/")) continue;
         if (fileName === "index.html") continue; // served (and cached) as "/"
         urls.add(`/${fileName}`);
       }

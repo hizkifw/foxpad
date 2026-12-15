@@ -1,10 +1,11 @@
 /// <reference lib="webworker" />
 /**
  * Foxpad service worker (built to /sw.js by the `foxpad-sw` plugin in vite.config.ts).
- * - Precache: the app shell ("/") + every built asset + public files, injected at build time with a build hash,
+ * - Precache: the app shell ("/") + every built app asset + public files, injected at build time with a build hash,
  *   so the app launches offline right after the first visit.
- * - Runtime: cache-first for hashed /assets/*, network-first (3s timeout) with cached-shell fallback for
- *   navigations, stale-while-revalidate for other same-origin GETs. /api/*, /p/*, /s/* are never touched.
+ * - Runtime: cache-first for navigations (from the build-hashed precache so PWA cold launches never block on the
+ *   network; updates arrive via SW update + controllerchange reload prompt) and hashed /assets/*, stale-while-
+ *   revalidate for other same-origin GETs. /api/*, /p/*, /s/* are never touched.
  * Must not use imports: it is emitted as a classic script.
  */
 
@@ -17,7 +18,6 @@ const PRECACHE = `${PREFIX}precache-${__FP_BUILD__}`;
 const RUNTIME = `${PREFIX}runtime-${__FP_BUILD__}`;
 const SHELL = "/";
 const BYPASS = /^\/(api|p|s)(\/|$)/;
-const NAV_TIMEOUT_MS = 3000;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -58,21 +58,13 @@ self.addEventListener("fetch", (event) => {
 });
 
 async function navigate(req: Request): Promise<Response> {
-  const network = fetch(req);
-  const timeout = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), NAV_TIMEOUT_MS));
-  try {
-    const res = await Promise.race([network, timeout]);
-    if (res && (res.ok || res.status < 500)) return res;
-  } catch {
-    // offline: fall through to the cached shell
-  }
   const cached = (await caches.match(SHELL, { cacheName: PRECACHE })) ?? (await caches.match(SHELL));
   if (cached) return cached;
-  return network; // nothing cached yet: wait for the network after all
+  return fetch(req);
 }
 
 async function cacheFirst(req: Request): Promise<Response> {
-  const cached = await caches.match(req);
+  const cached = (await caches.match(req, { cacheName: PRECACHE })) ?? (await caches.match(req));
   if (cached) return cached;
   const res = await fetch(req);
   if (res.ok) {
