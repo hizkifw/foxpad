@@ -22,6 +22,9 @@ import type { PaletteHandle } from "./ui/palette";
 import { DocTextCache, MOD, createToaster, isMac, type Shell } from "./ui/shell";
 import { createSidebar } from "./ui/sidebar";
 import { installSyncErrorToast } from "./ui/sync-toast";
+import { createUpdateManager, setVersionReporter } from "./updates";
+
+const APP_BUILD = typeof __FP_APP_BUILD__ === "string" ? __FP_APP_BUILD__ : "dev";
 
 const UNTITLED = "Untitled";
 /** Settings / pairing / publishing / zip / QR / markdown / dialogs are loaded on demand to keep startup fast. */
@@ -108,15 +111,48 @@ function $<T extends HTMLElement = HTMLElement>(id: string): T {
 
 /* ---------------- service worker ---------------- */
 
-function registerServiceWorker(toast: Shell["toast"]): void {
-  if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
-  const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (hadController) toast("Update ready.", { action: { label: "Reload", run: () => location.reload() } });
-  });
-  addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch((err) => console.warn("SW registration failed", err));
-  });
+interface SwHandle {
+  check(): Promise<void>;
+  onReady(cb: () => void): void;
+}
+
+function registerServiceWorker(): SwHandle {
+  let ready = false;
+  let readyCb: (() => void) | null = null;
+  let regPromise: Promise<ServiceWorkerRegistration | null> = Promise.resolve(null);
+
+  if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController) return;
+      ready = true;
+      readyCb?.();
+    });
+    const doRegister = () =>
+      navigator.serviceWorker
+        .register("/sw.js", { scope: "/" })
+        .catch((err) => {
+          console.warn("SW registration failed", err);
+          return null;
+        });
+    regPromise =
+      document.readyState === "complete"
+        ? doRegister()
+        : new Promise<ServiceWorkerRegistration | null>((resolve) => {
+            addEventListener("load", () => resolve(doRegister()), { once: true });
+          });
+  }
+
+  return {
+    async check() {
+      const reg = await regPromise;
+      await reg?.update();
+    },
+    onReady(cb) {
+      readyCb = cb;
+      if (ready) cb();
+    },
+  };
 }
 
 /* ---------------- appearance ---------------- */
@@ -246,20 +282,21 @@ function vaultTabLink(channel: BroadcastChannel): TabLink {
 
 async function start(): Promise<void> {
   const toast = createToaster($("fp-toasts"));
-  registerServiceWorker(toast);
+  const sw = registerServiceWorker();
   const channel = tabChannel();
   // A vault-key change (pairing, replace, switch back) was done by the leader: every tab starts over.
   channel?.addEventListener("message", (e: MessageEvent<TabMessage>) => {
     if (e.data?.t === "vault-changed") location.reload();
   });
   const [{ role, becameLeader }, db] = await Promise.all([electLeader(), FoxpadDB.open()]);
-  await boot(toast, pairHash, role, becameLeader, db);
+  await boot(toast, sw, pairHash, role, becameLeader, db);
 }
 
 /* ---------------- boot ---------------- */
 
 async function boot(
   toast: ReturnType<typeof createToaster>,
+  sw: SwHandle,
   pairHash: string | null,
   initialRole: Role,
   becameLeader: Promise<void>,
@@ -329,6 +366,26 @@ async function boot(
   let syncLoading = false;
   let stopped = false;
 
+  /* ---------- proactive updates (silent auto-reload on note switch; toast only when mandatory) ---------- */
+  let flushPendingEdits: () => Promise<void> = () => vault.flush();
+  const updates = createUpdateManager({
+    currentBuild: APP_BUILD,
+    toast,
+    flushBeforeReload: () => flushPendingEdits(),
+    checkSwUpdate: () => sw.check(),
+    onUpdateRequired: (info) => {
+      if (role === "leader") {
+        channel?.postMessage({
+          t: "update-required",
+          minProtocolVersion: info.minProtocolVersion,
+          appBuild: info.appBuild,
+        } satisfies TabMessage);
+      }
+    },
+  });
+  sw.onReady(() => updates.markUpdateReady());
+  setVersionReporter((info, source) => updates.observeServerVersion(info, source));
+
   /**
    * Sync on this device. Only the leader runs a SyncClient, and only while meta.syncEnabled (see syncEnabledOf);
    * until then the app never contacts the relay. Followers ask the leader via a "meta" message; a request made while
@@ -355,7 +412,13 @@ async function boot(
             if (stopped || !syncWanted) return;
             if (!sync) {
               const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${syncPath(keys.vaultId)}`;
-              sync = new SyncClientCtor({ vault, keys, url: wsUrl });
+              sync = new SyncClientCtor({
+                vault,
+                keys,
+                url: wsUrl,
+                appBuild: APP_BUILD !== "dev" ? APP_BUILD : undefined,
+                onVersion: (info) => updates.observeServerVersion(info, "sync"),
+              });
               sync.onStatus((s) => {
                 syncStatus.set(s);
                 channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
@@ -436,8 +499,10 @@ async function boot(
     const m = e.data;
     if (!m || stopped) return;
     if (role === "leader") {
-      if (m.t === "hello") channel.postMessage({ t: "status", status: syncStatus.status } satisfies TabMessage);
-      else if (m.t === "meta") {
+      if (m.t === "hello") {
+        channel.postMessage({ t: "status", status: syncStatus.status } satisfies TabMessage);
+        if (updates.isUpdateRequired) channel.postMessage({ t: "update-required" } satisfies TabMessage);
+      } else if (m.t === "meta") {
         const { syncEnabled, ...rest } = m.patch;
         if (Object.keys(rest).length) void db.setMeta(rest).catch((err) => console.warn("[foxpad] meta write failed", err));
         if (syncEnabled !== undefined) void applySyncEnabled(syncEnabled).catch((err) => console.warn("[foxpad] sync switch failed", err));
@@ -446,6 +511,11 @@ async function boot(
       syncStatus.set(m.status);
       // The leader acted on our request (or another tab's): nothing left to replay.
       if (pendingSyncRequest !== null && (m.status === "local") === !pendingSyncRequest) pendingSyncRequest = null;
+    } else if (role === "follower" && m.t === "update-required") {
+      updates.observeServerVersion(
+        { minProtocolVersion: m.minProtocolVersion, appBuild: m.appBuild, updateRequired: true },
+        "sync",
+      );
     }
   });
 
@@ -696,6 +766,20 @@ async function boot(
     if (current?.id === id) {
       if (focus) current.editor.focus();
       return;
+    }
+    // Seamless update: if a new SW version is already precached, flush edits and reload straight onto `id`.
+    if (booted && current && updates.isUpdateReady) {
+      const canReload =
+        !stopped &&
+        role !== "follower" &&
+        !document.querySelector(".fp-dialog-backdrop, .fp-palette-backdrop");
+      const reloaded = await updates.maybeReloadForNavigation(canReload, async () => {
+        commitTitleNow();
+        writeLocal(ACTIVE_DOC_CACHE, id);
+        persistedActiveDocId = id;
+        await db.setMeta({ activeDocId: id });
+      });
+      if (reloaded) return;
     }
     const ydoc = await acquire(id);
     closeCurrent();
@@ -1174,7 +1258,15 @@ async function boot(
 
   const deferSidebar = mobile.matches;
   sidebar = createSidebar(sidebarEl, shell, { deferInitialRender: deferSidebar });
-  installSyncErrorToast(syncStatus, { toast, openSettings: () => shell.openSettings() });
+  flushPendingEdits = async () => {
+    commitTitleNow();
+    await vault.flush();
+  };
+  installSyncErrorToast(syncStatus, {
+    toast,
+    openSettings: () => shell.openSettings(),
+    suppress: () => updates.isUpdateRequired,
+  });
   syncSidebar();
   $("fp-empty-new").addEventListener("click", () => void shell.newDoc());
 
@@ -1266,6 +1358,11 @@ async function boot(
         .then(({ installLinkHint }) => installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openJoinLink }))
         .catch((err) => console.warn("[foxpad] couldn't load link hint", err));
     }
+    // Passive throttled SW update checks for local-only devices on resume / reconnect.
+    window.addEventListener("online", () => updates.maybePeriodicCheck());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") updates.maybePeriodicCheck();
+    });
   };
   // Yield one macrotask so the initial editor frame paints immediately; works in background tabs too.
   setTimeout(runAfterPaint, 0);

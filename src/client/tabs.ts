@@ -27,7 +27,9 @@ export type TabMessage =
   /** follower → leader: perform a vault-key change */
   | { t: "vault-op"; op: VaultChange }
   /** The vault key on this device changed: every tab reloads. */
-  | { t: "vault-changed" };
+  | { t: "vault-changed" }
+  /** Leader → followers: relay rejected this client as below MIN_PROTOCOL_VERSION. */
+  | { t: "update-required"; minProtocolVersion?: number; appBuild?: string };
 
 let shared: BroadcastChannel | null | undefined;
 

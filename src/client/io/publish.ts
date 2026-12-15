@@ -10,10 +10,11 @@
  * Switching kinds retires the old link (DELETE) and publishes under a fresh slug/token/key.
  */
 import { fromBase64Url, toBase64Url } from "../../shared/base64";
-import type { PublishKind, PublishRequest, PublishResponse } from "../../shared/protocol";
+import { HEADER_PROTOCOL, PROTOCOL_VERSION, type PublishKind, type PublishRequest, type PublishResponse } from "../../shared/protocol";
 import { generateAesKey, importAesKey, randomToken, sealEnvelope } from "../crypto/e2ee";
 import type { AppContext } from "../app-context";
 import type { DocMeta } from "../storage/vault";
+import { reportHttpResponseVersion } from "../updates";
 
 export type PublishContext = Pick<AppContext, "vault" | "docMarkdown">;
 
@@ -46,14 +47,19 @@ function endpoint(opts: PublishOptions | undefined, path: string): string {
 
 async function call(opts: PublishOptions | undefined, path: string, init: RequestInit): Promise<Response> {
   const f = opts?.fetch ?? globalThis.fetch.bind(globalThis);
+  const headers = new Headers(init.headers);
+  if (!headers.has(HEADER_PROTOCOL)) headers.set(HEADER_PROTOCOL, String(PROTOCOL_VERSION));
+  let res: Response;
   try {
-    return await f(endpoint(opts, path), { ...init, credentials: "omit" });
+    res = await f(endpoint(opts, path), { ...init, headers, credentials: "omit" });
   } catch {
     const offline = typeof navigator !== "undefined" && navigator.onLine === false;
     throw new PublishError(
       offline ? "You're offline. Connect to publish." : "Couldn't reach the server. Try again.",
     );
   }
+  reportHttpResponseVersion(res);
+  return res;
 }
 
 async function errorFrom(res: Response): Promise<PublishError> {
@@ -65,11 +71,13 @@ async function errorFrom(res: Response): Promise<PublishError> {
     /* not JSON */
   }
   const msg =
-    res.status === 403
-      ? "Couldn't update this link — it belongs to another vault."
-      : res.status === 413
-        ? "Document exceeds the 1 MB publish limit."
-        : `Server error ${res.status}${detail ? `: ${detail}` : ""}`;
+    res.status === 426
+      ? "Update Foxpad to continue publishing."
+      : res.status === 403
+        ? "Couldn't update this link — it belongs to another vault."
+        : res.status === 413
+          ? "Document exceeds the 1 MB publish limit."
+          : `Server error ${res.status}${detail ? `: ${detail}` : ""}`;
   return new PublishError(msg, res.status);
 }
 

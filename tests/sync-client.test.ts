@@ -553,4 +553,37 @@ describe("SyncClient", () => {
     expect(await b.db.getDocState(id)).toBeUndefined();
     expect(a.vault.getMeta(id)).toBeUndefined();
   });
+
+  it("reports server version on auth_ok and halts reconnects with updateRequired when rejected as outdated", async () => {
+    const key = generateVaultKey();
+    const seen: Array<{ protocolVersion?: number; minProtocolVersion?: number; updateRequired?: boolean }> = [];
+    const a = await device(key);
+    const clientOk = new SyncClient({
+      vault: a.vault,
+      keys: a.keys,
+      url: wsUrl(base, syncPath(a.keys.vaultId)),
+      onVersion: (info) => seen.push(info),
+    });
+    clientOk.start();
+    await waitFor(() => clientOk.status === "synced", 5000, "clientOk synced");
+    expect(seen.some((v) => v.protocolVersion === 1 && v.minProtocolVersion === 1 && !v.updateRequired)).toBe(true);
+    clientOk.stop();
+
+    const outdatedSeen: Array<{ minProtocolVersion?: number; updateRequired?: boolean }> = [];
+    const clientOld = new SyncClient({
+      vault: a.vault,
+      keys: a.keys,
+      url: wsUrl(base, syncPath(a.keys.vaultId)),
+      protocolVersion: 0,
+      backoffBaseMs: 30,
+      onVersion: (info) => outdatedSeen.push(info),
+    });
+    clientOld.start();
+    await waitFor(() => outdatedSeen.some((v) => v.updateRequired), 5000, "updateRequired signalled");
+    expect(clientOld.status).toBe("error");
+    const countAfterReject = outdatedSeen.length;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(outdatedSeen.length).toBe(countAfterReject); // no tight reconnect loop after update_required
+    clientOld.stop();
+  });
 });

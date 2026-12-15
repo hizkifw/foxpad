@@ -41,7 +41,14 @@
  * when it was purged) are not applied but answered with another purge.
  */
 import * as Y from "yjs";
-import { COMPACT_THRESHOLD, type ClientMsg, type ServerMsg } from "../../shared/protocol";
+import {
+  CLOSE_UPDATE_REQUIRED,
+  COMPACT_THRESHOLD,
+  PROTOCOL_VERSION,
+  type ClientMsg,
+  type ServerMsg,
+  type ServerVersionInfo,
+} from "../../shared/protocol";
 import { fromBase64Url, toBase64Url } from "../../shared/base64";
 import { decryptUpdate, encryptUpdate, type VaultKeys } from "../crypto/e2ee";
 import type { OutboxRecord } from "../storage/idb";
@@ -64,6 +71,12 @@ export interface SyncClientOptions {
   /** Backoff after an auth failure (default 60s doubling up to 15min). */
   authBackoffBaseMs?: number;
   authBackoffMaxMs?: number;
+  /** Protocol version sent in `auth` (defaults to PROTOCOL_VERSION). */
+  protocolVersion?: number;
+  /** Client build id sent in `auth` (optional). */
+  appBuild?: string;
+  /** Called with server version metadata on `auth_ok` or `update_required` rejection. */
+  onVersion?: (info: ServerVersionInfo) => void;
 }
 
 /** Max decoded payload accepted by the relay. */
@@ -152,6 +165,9 @@ export class SyncClient {
   private readonly backoffMax: number;
   private readonly authBackoffBase: number;
   private readonly authBackoffMax: number;
+  private readonly protocolVersion: number;
+  private readonly appBuild?: string;
+  private readonly onVersion?: (info: ServerVersionInfo) => void;
 
   private _status: SyncStatus = "local";
   private readonly listeners = new Set<(s: SyncStatus) => void>();
@@ -163,6 +179,7 @@ export class SyncClient {
   private attempts = 0;
   private authFailed = false;
   private authAttempts = 0;
+  private updateRequired = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdog: ReturnType<typeof setInterval> | null = null;
   private unsubLocal: (() => void) | null = null;
@@ -191,6 +208,9 @@ export class SyncClient {
     this.backoffMax = opts.backoffMaxMs ?? 30_000;
     this.authBackoffBase = opts.authBackoffBaseMs ?? 60_000;
     this.authBackoffMax = opts.authBackoffMaxMs ?? 15 * 60_000;
+    this.protocolVersion = opts.protocolVersion ?? PROTOCOL_VERSION;
+    this.appBuild = opts.appBuild;
+    this.onVersion = opts.onVersion;
   }
 
   get status(): SyncStatus {
@@ -209,6 +229,7 @@ export class SyncClient {
     this.attempts = 0;
     this.authFailed = false;
     this.authAttempts = 0;
+    this.updateRequired = false;
     this.committedSeq = 0;
     this.persistedSeq = 0;
     this.applyStuck = false;
@@ -261,7 +282,7 @@ export class SyncClient {
   private computeStatus(): SyncStatus {
     if (!this.running) return "local";
     const s = this.session;
-    if (this.applyStuck || this.quotaExceeded) return "error";
+    if (this.applyStuck || this.quotaExceeded || this.updateRequired) return "error";
     if (!s) {
       if (this.authFailed) return "error";
       if (isOffline()) return "offline";
@@ -294,7 +315,7 @@ export class SyncClient {
   /* ---------------- connection management ---------------- */
 
   private readonly onOnline = () => {
-    if (!this.running) return;
+    if (!this.running || this.updateRequired) return;
     this.attempts = 0;
     if (!this.session) {
       this.clearReconnect();
@@ -312,7 +333,7 @@ export class SyncClient {
     if (!this.running || !hasDocument() || document.visibilityState !== "visible") return;
     const s = this.session;
     if (!s) {
-      if (this.authFailed || this.applyStuck) return;
+      if (this.authFailed || this.applyStuck || this.updateRequired) return;
       this.clearReconnect();
       void this.connect();
     } else if (s.ws.readyState === WebSocket.OPEN) {
@@ -330,6 +351,10 @@ export class SyncClient {
   private scheduleReconnect(): void {
     if (!this.running || this.session) return;
     this.clearReconnect();
+    if (this.updateRequired) {
+      this.updateStatus();
+      return;
+    }
     let delay: number;
     if (this.authFailed || this.applyStuck) {
       delay = Math.min(this.authBackoffMax, this.authBackoffBase * 2 ** Math.min(this.authAttempts, 20));
@@ -423,12 +448,22 @@ export class SyncClient {
 
     ws.addEventListener("open", () => {
       if (s.dead) return;
-      this.send(s, { t: "auth", authToken: this.keys.authToken });
+      this.send(s, {
+        t: "auth",
+        authToken: this.keys.authToken,
+        protocolVersion: this.protocolVersion,
+        ...(this.appBuild ? { appBuild: this.appBuild } : {}),
+      });
     });
     ws.addEventListener("message", (ev: MessageEvent) => this.onMessage(s, ev.data));
     ws.addEventListener("close", (ev: CloseEvent) => {
       if (s.dead) return;
       if (ev.code === CLOSE_AUTH_FAILED) this.authFailed = true;
+      if (ev.code === CLOSE_UPDATE_REQUIRED) {
+        const already = this.updateRequired;
+        this.updateRequired = true;
+        if (!already) this.onVersion?.({ updateRequired: true });
+      }
       this.dropSession(s, `closed ${ev.code}`);
     });
     ws.addEventListener("error", () => {
@@ -600,12 +635,28 @@ export class SyncClient {
         this.authAttempts = 0;
         s.authHead = msg.headSeq;
         s.phase = "catchup";
+        this.onVersion?.({
+          protocolVersion: msg.protocolVersion,
+          minProtocolVersion: msg.minProtocolVersion,
+          appBuild: msg.appBuild,
+        });
         // Before the pull, so the relay doesn't stream rows it's about to delete.
         for (const docId of s.pendingPurges) this.sendPurge(s, docId);
         this.send(s, { t: "pull", afterSeq: s.afterSeq });
         this.updateStatus();
         return;
       case "auth_err":
+        if (msg.code === "update_required") {
+          console.warn("[foxpad/sync] client update required (min protocol:", msg.minProtocolVersion, ")");
+          this.updateRequired = true;
+          this.onVersion?.({
+            minProtocolVersion: msg.minProtocolVersion,
+            appBuild: msg.appBuild,
+            updateRequired: true,
+          });
+          this.dropSession(s, "update required");
+          return;
+        }
         console.error("[foxpad/sync] auth failed:", msg.reason);
         this.authFailed = true;
         this.dropSession(s, "auth failed");

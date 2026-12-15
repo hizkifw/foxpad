@@ -12,6 +12,8 @@ export interface SyncErrorToastOptions {
   offlineDelayMs?: number;
   /** Injectable online check for tests (default checks navigator.onLine !== false). */
   isOnline?: () => boolean;
+  /** When true, suppresses/hides the generic sync error toast (e.g. an update-required toast is shown instead). */
+  suppress?: () => boolean;
 }
 
 const TOAST_ID = "sync-error";
@@ -62,6 +64,10 @@ export function installSyncErrorToast(sync: SyncStatusSource, opts: SyncErrorToa
   };
 
   const show = (level: Level) => {
+    if (opts.suppress?.()) {
+      hide();
+      return;
+    }
     if (dismissed && RANK[level] <= RANK[dismissed]) return;
     const message = level === "error" ? MSG_ERROR : isOnline() ? MSG_UNREACHABLE : MSG_OFFLINE;
     if (handle && shown?.level === level && shown.message === message) return;
