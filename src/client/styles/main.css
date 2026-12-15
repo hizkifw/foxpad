@@ -84,10 +84,8 @@
 *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html,
-body { height: 100%; margin: 0; }
+body { height: 100%; margin: 0; background: var(--fp-bg); color: var(--fp-fg); }
 body {
-  background: var(--fp-bg);
-  color: var(--fp-fg);
   font: 15px/1.5 var(--fp-font-ui);
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;

@@ -122,15 +122,63 @@ function registerServiceWorker(toast: Shell["toast"]): void {
 /* ---------------- appearance ---------------- */
 
 const root = document.documentElement;
+const darkScheme = matchMedia("(prefers-color-scheme: dark)");
+let currentTheme: Theme = "system";
+let themeNudgeRaf = 0;
+
+function isStandalonePwa(): boolean {
+  return matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone === true;
+}
+
+/** Replaces `<meta name="theme-color">` with a fresh element so iOS WebKit reliably fires themeColorDidChange. */
+function setThemeColorMeta(color: string): void {
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) m.remove();
+  const m = document.createElement("meta");
+  m.name = "theme-color";
+  m.content = color;
+  document.head.appendChild(m);
+}
+
+function isDarkTheme(t: Theme): boolean {
+  return t === "dark" || (t === "system" && darkScheme.matches);
+}
+
+/**
+ * Forces iOS standalone PWAs to repaint the native status bar without waiting for a scroll gesture.
+ * WebKit short-circuits `didChangeThemeColor` when the new color equals its cached value, so we step through a
+ * 1/255th channel delta and settle on the exact theme color on the next animation frame.
+ */
+function syncStatusBar(t: Theme, nudge = false): void {
+  cancelAnimationFrame(themeNudgeRaf);
+  const dark = isDarkTheme(t);
+  const exact = dark ? THEME_COLORS.dark : THEME_COLORS.light;
+  if (!nudge) {
+    setThemeColorMeta(exact);
+    return;
+  }
+  setThemeColorMeta(dark ? "#1c1b1b" : "#fffffe");
+  themeNudgeRaf = requestAnimationFrame(() => {
+    setThemeColorMeta(exact);
+  });
+}
+
+darkScheme.addEventListener("change", () => {
+  if (currentTheme === "system") syncStatusBar("system", isStandalonePwa());
+});
+
+if (isStandalonePwa()) {
+  addEventListener("pageshow", () => syncStatusBar(currentTheme, true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") syncStatusBar(currentTheme, true);
+  });
+}
 
 function applyTheme(t: Theme): void {
+  currentTheme = t;
   if (t === "system") delete root.dataset.theme;
   else root.dataset.theme = t;
   writeLocal(THEME_CACHE, t === "system" ? null : t);
-  for (const m of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
-    const scheme = m.media.includes("dark") ? "dark" : "light";
-    m.content = THEME_COLORS[t === "system" ? scheme : t];
-  }
+  syncStatusBar(t, isStandalonePwa());
 }
 
 function applyFont(f: FontChoice): void {
@@ -1206,6 +1254,7 @@ async function boot(
   /* ---------- deferred post-paint startup (sync, purge sweep, mobile sidebar, drag-drop, link hint) ---------- */
   const runAfterPaint = () => {
     if (stopped) return;
+    if (isStandalonePwa()) syncStatusBar(currentTheme, true);
     if (role !== "follower") {
       void becomeLeaderDuties(meta);
       void vault.sweepPurged().catch((err) => console.warn("[foxpad] purge sweep failed", err));
