@@ -75,11 +75,27 @@ function foxpadServiceWorker(): Plugin {
   };
 }
 
+/**
+ * Allows the tiny synchronous boot-theme inline `<script data-fp-boot>` in index.html under strict CSP by
+ * computing its exact SHA-256 hash and injecting it into `script-src` (in both dev and build).
+ */
+function foxpadBootCsp(): Plugin {
+  return {
+    name: "foxpad-boot-csp",
+    transformIndexHtml(html) {
+      const m = /<script\s+data-fp-boot>([\s\S]*?)<\/script>/.exec(html);
+      if (!m) return html;
+      const digest = createHash("sha256").update(m[1], "utf8").digest("base64");
+      return html.replace("script-src 'self'", `script-src 'self' 'sha256-${digest}'`);
+    },
+  };
+}
+
 // Client PWA build. Output goes to dist/client, served by the Worker's static assets binding.
 export default defineConfig({
   root: clientDir,
   publicDir,
-  plugins: [foxpadServiceWorker()],
+  plugins: [foxpadBootCsp(), foxpadServiceWorker()],
   build: {
     outDir: resolve(import.meta.dirname, "dist/client"),
     emptyOutDir: true,

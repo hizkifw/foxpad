@@ -12,6 +12,7 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#1c1b1a" media="(prefers-color-scheme: dark)" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Foxpad" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -33,6 +34,18 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <style>
+      :root{color-scheme:light;--fp-bg:#ffffff;--fp-fg:#1f1e1c;--fp-muted:#6b6862;--fp-border:#e4e1db}
+      @media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--fp-bg:#1c1b1a;--fp-fg:#e9e6e1;--fp-muted:#a29e97;--fp-border:#383633}}
+      :root[data-theme="dark"]{color-scheme:dark;--fp-bg:#1c1b1a;--fp-fg:#e9e6e1;--fp-muted:#a29e97;--fp-border:#383633}
+      *,*::before,*::after{box-sizing:border-box}[hidden]{display:none!important}
+      html,body{height:100%;margin:0}body{background:var(--fp-bg);color:var(--fp-fg)}
+      .fp-app{display:flex;height:100vh;height:100dvh;overflow:hidden}
+      .fp-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+      .fp-topbar{display:flex;align-items:center;min-height:44px;padding:4px 10px;padding-top:max(4px,env(safe-area-inset-top));background:var(--fp-bg);border-bottom:1px solid var(--fp-border)}
+      .fp-loading{opacity:0;animation:fp-load-in .18s ease .16s forwards}@keyframes fp-load-in{to{opacity:1}}
+    </style>
+    <script data-fp-boot>try{var r=document.documentElement,t=localStorage.getItem("foxpad:theme"),f=localStorage.getItem("foxpad:font");if(t==="light"||t==="dark"){r.dataset.theme=t;var c=t==="dark"?"#1c1b1a":"#ffffff";document.querySelectorAll('meta[name="theme-color"]').forEach(function(m){m.content=c})}if(f==="sans"||f==="serif"||f==="system")r.dataset.font=f}catch(e){}</script>
     <script type="module" src="./main.ts"></script>
   </head>
   <body>

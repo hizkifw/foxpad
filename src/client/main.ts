@@ -31,8 +31,10 @@ const MOBILE = "(max-width: 759px)";
 const THEME_COLORS = { light: "#ffffff", dark: "#1c1b1a" };
 /** sessionStorage key: a device link pasted into an open tab survives exactly one reload. */
 const PAIR_STASH = "foxpad:pair";
-/** localStorage key: last active doc id, used to prefetch its state in the initial readonly IDB transaction. */
+/** localStorage keys mirrored from IDB for instant first-paint theme/font and boot prefetch. */
 const ACTIVE_DOC_CACHE = "foxpad:active-doc";
+const THEME_CACHE = "foxpad:theme";
+const FONT_CACHE = "foxpad:font";
 /** How long a new tab waits for the vault lock before booting as a follower (covers the reload hand-over). */
 const LOCK_WAIT_MS = 400;
 
@@ -124,6 +126,7 @@ const root = document.documentElement;
 function applyTheme(t: Theme): void {
   if (t === "system") delete root.dataset.theme;
   else root.dataset.theme = t;
+  writeLocal(THEME_CACHE, t === "system" ? null : t);
   for (const m of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) {
     const scheme = m.media.includes("dark") ? "dark" : "light";
     m.content = THEME_COLORS[t === "system" ? scheme : t];
@@ -132,6 +135,7 @@ function applyTheme(t: Theme): void {
 
 function applyFont(f: FontChoice): void {
   root.dataset.font = f;
+  writeLocal(FONT_CACHE, f);
 }
 
 /* ---------------- tabs: one leader, any number of followers ---------------- */
