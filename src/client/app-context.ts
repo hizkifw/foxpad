@@ -43,6 +43,7 @@ export interface AppContext {
   setFont(f: FontChoice): void;
   setVimMode(on: boolean): void;
   setAutoPunctuation(on: boolean): void;
+  setWordCount(on: boolean): void;
   /** Small non-blocking notification in a corner. */
   toast(message: string): void;
 }

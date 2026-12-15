@@ -31,7 +31,7 @@
   .fp-palette-backdrop,
   .fp-dialog-backdrop,
   .fp-link-popover,
-  .fp-vim-status { display: none !important; }
+  .fp-statusbar { display: none !important; }
 
   .fp-app,
   .fp-main,

@@ -12,6 +12,7 @@ import type { FontChoice, SyncStatus, SyncStatusSource, Theme } from "./app-cont
 import type { VaultKeys } from "./crypto/e2ee";
 import { createEditor, preloadVim, type EditorHandle, type VimMode, type VimPluginState } from "./editor/core";
 import { createToolbar } from "./editor/toolbar";
+import { countDoc, formatWordCount } from "./editor/word-count";
 import { installMarkdownDrop, pickMarkdownFiles } from "./io/markdown-files";
 import { FoxpadDB, hasSyncedBefore, syncEnabledOf, type MetaRecord } from "./storage/idb";
 import { Vault, type DocMeta, type TabLink, type VaultWire } from "./storage/vault";
@@ -19,8 +20,9 @@ import type { SyncClient } from "./sync/client";
 import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type VaultChange } from "./tabs";
 import { ancestorIds } from "./ui/doc-tree";
 import type { PaletteHandle } from "./ui/palette";
-import { DocTextCache, MOD, createToaster, isMac, type Shell } from "./ui/shell";
+import { DocTextCache, MOD, createToaster, h, isMac, type Shell } from "./ui/shell";
 import { createSidebar } from "./ui/sidebar";
+import { createStatusBar } from "./ui/status-bar";
 import { installSyncErrorToast } from "./ui/sync-toast";
 import { createUpdateManager, setVersionReporter } from "./updates";
 
@@ -325,6 +327,7 @@ async function boot(
   let vimEnabled = !!meta.vimMode;
   if (vimEnabled) void preloadVim();
   let autoPunctuationEnabled = !!meta.autoPunctuation;
+  let wordCountEnabled = meta.wordCount !== false;
 
   const vaultKey = fromBase64Url(storedKey);
   let derivedKeys: VaultKeys | null = null;
@@ -571,7 +574,11 @@ async function boot(
   const titleEl = $<HTMLTextAreaElement>("fp-title");
   const printTitle = $("fp-print-title");
   const editorMount = $("fp-editor");
-  const vimStatusEl = $("fp-vim-status");
+  const statusBar = createStatusBar($("fp-statusbar"));
+  const vimStatusEl = h("div", { id: "fp-vim-status", class: "fp-vim-status", role: "status", "aria-live": "polite" });
+  const vimIndicator = statusBar.add({ key: "vim", el: vimStatusEl });
+  const wordCountEl = h("div", { id: "fp-word-count-indicator", class: "fp-word-count", role: "status", "aria-live": "off" });
+  const wordCountIndicator = statusBar.add({ key: "word-count", el: wordCountEl, align: "end" });
   const emptyEl = $("fp-empty");
   const emptyText = $("fp-empty-text");
   const shareBtn = $<HTMLButtonElement>("fp-share-btn");
@@ -586,12 +593,12 @@ async function boot(
 
   function renderVimStatus(st: VimPluginState | null): void {
     if (!st || !st.enabled || !current) {
-      vimStatusEl.hidden = true;
+      vimIndicator.setVisible(false);
       vimStatusEl.replaceChildren();
       delete vimStatusEl.dataset.mode;
       return;
     }
-    vimStatusEl.hidden = false;
+    vimIndicator.setVisible(true);
     vimStatusEl.dataset.mode = st.mode;
     const dot = document.createElement("span");
     dot.className = "fp-vim-dot";
@@ -631,6 +638,17 @@ async function boot(
   }
 
   let current: { id: string; ydoc: Y.Doc; editor: EditorHandle } | null = null;
+
+  function renderWordCount(): void {
+    if (!wordCountEnabled || !current) {
+      wordCountIndicator.setVisible(false);
+      wordCountEl.replaceChildren();
+      return;
+    }
+    wordCountIndicator.setVisible(true);
+    wordCountEl.textContent = formatWordCount(countDoc(current.editor.view.state.doc));
+  }
+
   let openChain: Promise<void> = Promise.resolve();
   /** Set once the initial document is open; catalog changes before that are handled at the end of boot. */
   let booted = false;
@@ -668,6 +686,7 @@ async function boot(
     document.title = "Foxpad";
     syncShareButton();
     renderBreadcrumbs();
+    renderWordCount();
   }
 
   /** Top-bar Share button: shown while a doc is open; a dot marks a published doc (public / private link). */
@@ -755,6 +774,7 @@ async function boot(
     editorMount.replaceChildren();
     release(id);
     renderVimStatus(null);
+    renderWordCount();
     toolbar.update();
     syncShareButton();
     renderBreadcrumbs();
@@ -785,7 +805,10 @@ async function boot(
     closeCurrent();
     let pendingVimState: VimPluginState | null = null;
     const editor = createEditor(editorMount, ydoc, {
-      onChange: scheduleAutoTitle,
+      onChange: () => {
+        scheduleAutoTitle();
+        renderWordCount();
+      },
       vimMode: vimEnabled,
       autoPunctuation: autoPunctuationEnabled,
       onVimStateChange: (st) => {
@@ -795,6 +818,7 @@ async function boot(
     });
     current = { id, ydoc, editor };
     renderVimStatus(pendingVimState);
+    renderWordCount();
     emptyEl.hidden = true;
     page.hidden = false;
     showTitle(vault.getMeta(id)?.title ?? UNTITLED);
@@ -991,6 +1015,7 @@ async function boot(
     editorMount.replaceChildren();
     refs.delete(id);
     renderVimStatus(null);
+    renderWordCount();
     toolbar.update();
     if (booted) openFallback();
   });
@@ -1033,6 +1058,11 @@ async function boot(
       autoPunctuationEnabled = on;
       current?.editor.setAutoPunctuation(on);
       writeMeta({ autoPunctuation: on });
+    },
+    setWordCount(on) {
+      wordCountEnabled = on;
+      renderWordCount();
+      writeMeta({ wordCount: on });
     },
     toast,
     async newDoc(parentId) {
@@ -1195,6 +1225,11 @@ async function boot(
       shell.setAutoPunctuation(next);
       toast(next ? "Auto punctuation on." : "Auto punctuation off.");
     },
+    toggleWordCount() {
+      const next = !wordCountEnabled;
+      shell.setWordCount(next);
+      toast(next ? "Word count on." : "Word count off.");
+    },
     openSettings: () => void Promise.all([loadSettings(), getKeys()]).then(([m]) => m.openSettings(shell), onLoadError),
     openPublish: (id) => void Promise.all([loadSettings(), getKeys()]).then(([m]) => m.openPublishDialog(shell, id), onLoadError),
     openPalette: () => openPalette(),
@@ -1228,6 +1263,12 @@ async function boot(
           title: "Toggle auto punctuation",
           keywords: "smart quotes curly dashes em en ellipsis arrows typography google docs",
           run: () => shell.toggleAutoPunctuation(),
+        });
+        registerCommand({
+          id: "word-count",
+          title: "Toggle word count",
+          keywords: "words characters length status indicator counter",
+          run: () => shell.toggleWordCount(),
         });
         registerCommand({ id: "search", title: "Search documents", keywords: "find filter sidebar", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
         registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });

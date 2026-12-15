@@ -58,6 +58,7 @@ function keptPrefs(meta: MetaRecord): Partial<MetaRecord> {
   if (meta.font) keep.font = meta.font;
   if (meta.vimMode !== undefined) keep.vimMode = meta.vimMode;
   if (meta.autoPunctuation !== undefined) keep.autoPunctuation = meta.autoPunctuation;
+  if (meta.wordCount !== undefined) keep.wordCount = meta.wordCount;
   if (meta.sidebarCollapsed !== undefined) keep.sidebarCollapsed = meta.sidebarCollapsed;
   return keep;
 }
@@ -337,11 +338,14 @@ function editorSection(app: AppContext): HTMLElement {
   input.addEventListener("change", () => app.setVimMode(input.checked));
   const punctInput = h("input", { type: "checkbox", id: "fp-auto-punctuation" });
   punctInput.addEventListener("change", () => app.setAutoPunctuation(punctInput.checked));
+  const wordCountInput = h("input", { type: "checkbox", id: "fp-word-count" });
+  wordCountInput.addEventListener("change", () => app.setWordCount(wordCountInput.checked));
   void app.db
     .getMeta()
     .then((m) => {
       input.checked = !!m.vimMode;
       punctInput.checked = !!m.autoPunctuation;
+      wordCountInput.checked = m.wordCount !== false;
     })
     .catch(() => undefined);
   const label = h(
@@ -374,7 +378,22 @@ function editorSection(app: AppContext): HTMLElement {
       }),
     ),
   );
-  return section("Editor", label, punctLabel);
+  const wordCountLabel = h(
+    "label",
+    { class: "fp-toggle", for: "fp-word-count" },
+    wordCountInput,
+    h(
+      "span",
+      {},
+      h("strong", { text: "Word count" }),
+      h("br"),
+      h("span", {
+        class: "fp-muted",
+        text: "Show the word and character count in the corner while editing.",
+      }),
+    ),
+  );
+  return section("Editor", label, punctLabel, wordCountLabel);
 }
 
 /* ---------------- Sync & devices ---------------- */

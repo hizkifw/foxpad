@@ -185,25 +185,38 @@ kbd {
 .fp-share-btn[data-published="public"] .fp-share-dot { background: var(--fp-accent); }
 .fp-share-btn[data-published="private"] .fp-share-dot { background: var(--fp-ok); }
 
-/* ---------- Vim mode indicator ---------- */
-.fp-vim-status {
-  position: absolute;
-  left: 0;
-  bottom: 0;
-  z-index: 15;
-  display: inline-flex;
+/* ---------- Bottom status bar ---------- */
+.fp-statusbar {
+  flex: none;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 12px max(5px, env(safe-area-inset-bottom));
+  gap: 16px;
+  min-height: 28px;
+  padding: 4px 12px;
+  padding-bottom: max(4px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--fp-border);
-  border-right: 1px solid var(--fp-border);
-  border-top-right-radius: 6px;
   background: var(--fp-bg-soft);
   color: var(--fp-muted);
   font: 500 12px/1.3 var(--fp-font-ui);
   user-select: none;
-  pointer-events: none;
 }
+.fp-statusbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+.fp-statusbar-start { flex: 1 1 auto; }
+.fp-statusbar-end { flex: none; margin-left: auto; }
+.fp-statusbar-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fp-muted);
+  white-space: nowrap;
+}
+
+/* ---------- Vim mode status indicator ---------- */
 .fp-vim-dot {
   width: 6px;
   height: 6px;
@@ -230,6 +243,9 @@ kbd {
   color: var(--fp-fg);
   font: 500 11.5px/1.3 var(--fp-font-mono);
 }
+
+/* ---------- Word count status indicator ---------- */
+.fp-word-count { font-variant-numeric: tabular-nums; }
 
 /* ---------- Breadcrumbs (nested docs, above the title) ---------- */
 .fp-breadcrumbs {
