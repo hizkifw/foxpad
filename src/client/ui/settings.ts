@@ -345,7 +345,7 @@ function editorSection(app: AppContext): HTMLElement {
     .then((m) => {
       input.checked = !!m.vimMode;
       punctInput.checked = !!m.autoPunctuation;
-      wordCountInput.checked = m.wordCount !== false;
+      wordCountInput.checked = !!m.wordCount;
     })
     .catch(() => undefined);
   const label = h(

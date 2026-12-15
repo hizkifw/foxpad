@@ -250,7 +250,7 @@ Behaviour: connect → `auth` → `pull{afterSeq: meta.lastSeenSeq}` → apply d
   `indicator.setVisible(on)`; the bar (`#fp-statusbar.fp-statusbar`) shows itself while any registered indicator is
   visible and hides itself otherwise. Indicators stack in `.fp-statusbar-start` (default) or `.fp-statusbar-end`
   (`align: "end"`); their elements get `.fp-statusbar-item`. Hidden in print.
-- `MetaRecord.wordCount?: boolean` — device-local, default on (undefined or true ⇒ shown); kept across vault resets
+- `MetaRecord.wordCount?: boolean` — device-local, default off (undefined or false ⇒ hidden); kept across vault resets
   like `vimMode`. Settings → Editor toggle `#fp-word-count`; palette “Toggle word count”
   (`Shell.toggleWordCount()`, toasts the new state); `AppContext.setWordCount(on)` updates the open document and persists it.
 - `src/client/editor/word-count.ts`: `countText(text)`, `docPlainText(doc)`, `countDoc(doc)` and `formatWordCount(count)`

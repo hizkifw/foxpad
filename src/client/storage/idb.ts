@@ -11,7 +11,7 @@ export interface MetaRecord {
   font?: "sans" | "serif" | "system";
   vimMode?: boolean;
   autoPunctuation?: boolean;
-  /** Show the word/character count indicator (device-local; undefined ⇒ on). */
+  /** Show the word/character count indicator (device-local; default off). */
   wordCount?: boolean;
   activeDocId?: string;
   sidebarCollapsed?: boolean;

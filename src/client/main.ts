@@ -327,7 +327,7 @@ async function boot(
   let vimEnabled = !!meta.vimMode;
   if (vimEnabled) void preloadVim();
   let autoPunctuationEnabled = !!meta.autoPunctuation;
-  let wordCountEnabled = meta.wordCount !== false;
+  let wordCountEnabled = !!meta.wordCount;
 
   const vaultKey = fromBase64Url(storedKey);
   let derivedKeys: VaultKeys | null = null;
