@@ -17,4 +17,8 @@ export interface Env {
   VAULT_QUOTA_BYTES?: string;
   VAULT_QUOTA_ROWS?: string;
   AUTH_TIMEOUT_MS?: string;
+  /** Minimum client protocol version accepted by sync and publish endpoints (defaults to MIN_PROTOCOL_VERSION). */
+  MIN_PROTOCOL_VERSION?: string;
+  /** Optional explicit client build hash override (otherwise read from /version.json in ASSETS). */
+  APP_BUILD?: string;
 }

@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 const clientDir = resolve(import.meta.dirname, "src/client");
+const sharedDir = resolve(import.meta.dirname, "src/shared");
 const publicDir = resolve(clientDir, "public");
 const viewerHtml = resolve(clientDir, "viewer.html");
 
@@ -16,18 +17,33 @@ function listFiles(dir: string): string[] {
   });
 }
 
+/** Deterministic content hash of client + shared sources so client JS, sw.js, and version.json share one build id. */
+function computeAppBuild(): string {
+  const hash = createHash("sha256");
+  for (const dir of [clientDir, sharedDir]) {
+    for (const file of listFiles(dir).sort()) {
+      const rel = relative(import.meta.dirname, file).split("\\").join("/");
+      if (rel.endsWith("/robots.txt") || /\/public\/og-/.test(rel)) continue;
+      hash.update(rel);
+      hash.update(readFileSync(file));
+    }
+  }
+  const lock = resolve(import.meta.dirname, "package-lock.json");
+  if (existsSync(lock)) hash.update(readFileSync(lock));
+  return hash.digest("hex").slice(0, 12);
+}
+
 /**
- * Builds src/client/sw.ts into /sw.js (classic script) and injects the precache list (app shell, all built
- * assets except source maps and the share viewer page, public files) plus a content hash of the build.
+ * Builds src/client/sw.ts into /sw.js (classic script), emits /version.json for the Worker to report the
+ * latest build id, and injects the precache list + shared build hash into /sw.js.
  */
-function foxpadServiceWorker(): Plugin {
+function foxpadServiceWorker(appBuild: string): Plugin {
   const swSrc = resolve(clientDir, "sw.ts");
   return {
     name: "foxpad-sw",
     apply: "build",
     enforce: "post",
     async generateBundle(_opts, bundle) {
-      const hash = createHash("sha256");
       const urls = new Set<string>(["/"]);
       const appCss = new Set<string>();
       const viewerOnly = new Set<string>(["viewer.html"]);
@@ -42,32 +58,31 @@ function foxpadServiceWorker(): Plugin {
         }
       }
       for (const c of appCss) viewerOnly.delete(c);
-      for (const [fileName, out] of Object.entries(bundle).sort(([a], [b]) => a.localeCompare(b))) {
-        hash.update(fileName);
-        hash.update(out.type === "chunk" ? out.code : out.source);
+      for (const [fileName] of Object.entries(bundle).sort(([a], [b]) => a.localeCompare(b))) {
         if (fileName.endsWith(".map") || viewerOnly.has(fileName) || fileName.startsWith(".vite/")) continue;
         if (fileName === "index.html") continue; // served (and cached) as "/"
         urls.add(`/${fileName}`);
       }
       for (const file of listFiles(publicDir).sort()) {
         const rel = relative(publicDir, file).split("\\").join("/");
-        if (rel === "sw.js" || rel === "_headers" || rel === "_redirects") continue;
+        if (rel === "sw.js" || rel === "_headers" || rel === "_redirects" || rel === "version.json") continue;
         if (rel === "robots.txt" || rel.startsWith("og-")) continue; // crawler-facing files; don't download them into every client
-        hash.update(rel);
-        hash.update(readFileSync(file));
         urls.add(`/${rel}`);
       }
       const source = readFileSync(swSrc, "utf8");
-      hash.update(source);
-      const build = hash.digest("hex").slice(0, 12);
       const { code } = await transformWithOxc(source, swSrc, { lang: "ts" });
       const body = code.replace(/^\s*export\s*\{\s*\};?\s*$/m, "");
       this.emitFile({
         type: "asset",
+        fileName: "version.json",
+        source: JSON.stringify({ build: appBuild }),
+      });
+      this.emitFile({
+        type: "asset",
         fileName: "sw.js",
         source:
-          `/* Foxpad service worker — build ${build} */\n` +
-          `const __FP_BUILD__ = ${JSON.stringify(build)};\n` +
+          `/* Foxpad service worker — build ${appBuild} */\n` +
+          `const __FP_BUILD__ = ${JSON.stringify(appBuild)};\n` +
           `const __FP_PRECACHE__ = ${JSON.stringify([...urls])};\n` +
           body,
       });
@@ -92,23 +107,29 @@ function foxpadBootCsp(): Plugin {
 }
 
 // Client PWA build. Output goes to dist/client, served by the Worker's static assets binding.
-export default defineConfig({
-  root: clientDir,
-  publicDir,
-  plugins: [foxpadBootCsp(), foxpadServiceWorker()],
-  build: {
-    outDir: resolve(import.meta.dirname, "dist/client"),
-    emptyOutDir: true,
-    rolldownOptions: {
-      input: {
-        main: resolve(clientDir, "index.html"),
-        // The private-share viewer (/s/:slug) is optional so the shell builds on its own.
-        ...(existsSync(viewerHtml) ? { viewer: viewerHtml } : {}),
+export default defineConfig(({ command }) => {
+  const appBuild = command === "build" ? computeAppBuild() : "dev";
+  return {
+    root: clientDir,
+    publicDir,
+    define: {
+      __FP_APP_BUILD__: JSON.stringify(appBuild),
+    },
+    plugins: [foxpadBootCsp(), foxpadServiceWorker(appBuild)],
+    build: {
+      outDir: resolve(import.meta.dirname, "dist/client"),
+      emptyOutDir: true,
+      rolldownOptions: {
+        input: {
+          main: resolve(clientDir, "index.html"),
+          // The private-share viewer (/s/:slug) is optional so the shell builds on its own.
+          ...(existsSync(viewerHtml) ? { viewer: viewerHtml } : {}),
+        },
       },
     },
-  },
-  server: {
-    // `npm run dev` = UI-only dev server (no sync). Use `npm run dev:worker` for the full stack.
-    port: 5173,
-  },
+    server: {
+      // `npm run dev` = UI-only dev server (no sync). Use `npm run dev:worker` for the full stack.
+      port: 5173,
+    },
+  };
 });

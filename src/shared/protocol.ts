@@ -8,9 +8,31 @@
 /** Compaction threshold: when a doc has more than this many rows, a client may COMPACT it. */
 export const COMPACT_THRESHOLD = 100;
 
+/**
+ * Sync/API protocol version. Bump `PROTOCOL_VERSION` on protocol changes and `MIN_PROTOCOL_VERSION`
+ * when older clients must update before syncing or publishing.
+ */
+export const PROTOCOL_VERSION = 1;
+export const MIN_PROTOCOL_VERSION = 1;
+
+/** HTTP headers carrying server/client version metadata on /api/* traffic. */
+export const HEADER_PROTOCOL = "X-Foxpad-Protocol";
+export const HEADER_MIN_PROTOCOL = "X-Foxpad-Min-Protocol";
+export const HEADER_APP_BUILD = "X-Foxpad-Build";
+
+/** WebSocket close code when the server rejects a client below MIN_PROTOCOL_VERSION. */
+export const CLOSE_UPDATE_REQUIRED = 4010;
+
+export interface ServerVersionInfo {
+  protocolVersion?: number;
+  minProtocolVersion?: number;
+  appBuild?: string;
+  updateRequired?: boolean;
+}
+
 export type ClientMsg =
   /** Must be the first frame after open. */
-  | { t: "auth"; authToken: string }
+  | { t: "auth"; authToken: string; protocolVersion?: number; appBuild?: string }
   /** Request all rows with seq > afterSeq. Server replies with `update` frames then `pull_done`. */
   | { t: "pull"; afterSeq: number }
   | { t: "push"; clientMsgId: string; docId: string; payload: string }
@@ -31,8 +53,20 @@ export type ClientMsg =
   | { t: "ping" };
 
 export type ServerMsg =
-  | { t: "auth_ok"; headSeq: number }
-  | { t: "auth_err"; reason: string }
+  | {
+      t: "auth_ok";
+      headSeq: number;
+      protocolVersion?: number;
+      minProtocolVersion?: number;
+      appBuild?: string;
+    }
+  | {
+      t: "auth_err";
+      reason: string;
+      code?: "update_required";
+      minProtocolVersion?: number;
+      appBuild?: string;
+    }
   /** docRows = number of rows currently stored for docId (for compaction decisions). */
   | { t: "update"; seq: number; docId: string; payload: string; isSnapshot: boolean; docRows: number }
   | { t: "pull_done"; headSeq: number }

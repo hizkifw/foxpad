@@ -1,6 +1,7 @@
 import type { Env } from "./env";
-import { API_SECURITY_HEADERS, apiError, rateLimited, withHeaders } from "./http";
+import { API_SECURITY_HEADERS, apiError, json, rateLimited, withHeaders } from "./http";
 import { handlePublishRoutes } from "./publish";
+import { isClientVersionTooOld, minProtocolVersion, parseProtocolHeader, versionHeaders } from "./version";
 
 export { VaultSyncDO } from "./vault-sync-do";
 export type { Env } from "./env";
@@ -32,14 +33,30 @@ export default {
     }
 
     if (path.startsWith("/api/") || path.startsWith("/p/") || path.startsWith("/s/")) {
+      const vHeaders = path.startsWith("/api/") ? await versionHeaders(env) : null;
+      if (path.startsWith("/api/publish")) {
+        const clientProto = parseProtocolHeader(request);
+        if (isClientVersionTooOld(clientProto, env)) {
+          return json(
+            {
+              error: "update_required",
+              code: "update_required",
+              minProtocolVersion: minProtocolVersion(env),
+            },
+            426,
+            vHeaders ?? {},
+          );
+        }
+      }
       try {
         const res = await handlePublishRoutes(request, env, url);
-        if (res) return res;
+        if (res) return vHeaders ? withHeaders(res, vHeaders) : res;
       } catch (err) {
         console.error("publish route error", err);
-        return apiError(500, "internal error");
+        const errRes = apiError(500, "internal error");
+        return vHeaders ? withHeaders(errRes, vHeaders) : errRes;
       }
-      if (path.startsWith("/api/")) return apiError(404, "not found");
+      if (path.startsWith("/api/")) return withHeaders(apiError(404, "not found"), vHeaders ?? {});
     }
 
     const res = await env.ASSETS.fetch(request);

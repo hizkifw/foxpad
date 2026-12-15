@@ -695,4 +695,35 @@ describe("publish", () => {
     const big = await publish({ kind: "public", slug: rand(12), manageToken, title: "", markdown: "x".repeat(1024 * 1024 + 10) });
     expect(big.status).toBe(413);
   });
+
+  it("reports version metadata in sync auth_ok & /api/* headers and rejects clients below MIN_PROTOCOL_VERSION", async () => {
+    // 1. Normal sync auth_ok carries protocolVersion and minProtocolVersion.
+    const vault = newVaultId();
+    const token = newToken();
+    const ok = await connect(vault);
+    ok.send({ t: "auth", authToken: token, protocolVersion: 1 });
+    const authOk = await ok.next("auth_ok");
+    expect(authOk.protocolVersion).toBe(1);
+    expect(authOk.minProtocolVersion).toBe(1);
+    ok.close();
+
+    // 2. Outdated sync client (protocolVersion < MIN_PROTOCOL_VERSION) gets auth_err(update_required) + close 4010.
+    const old = await connect(vault);
+    old.send({ t: "auth", authToken: token, protocolVersion: 0 });
+    const err = await old.next("auth_err");
+    expect(err.code).toBe("update_required");
+    expect(err.minProtocolVersion).toBe(1);
+    expect((await old.waitClose())?.code).toBe(4010);
+
+    // 3. /api/publish includes version headers and rejects outdated X-Foxpad-Protocol with 426.
+    const res = await fetch(new URL("/api/publish", base), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Foxpad-Protocol": "0" },
+      body: JSON.stringify({ kind: "public", slug: rand(12), manageToken: rand(32), title: "Old", markdown: "hi" }),
+    });
+    expect(res.status).toBe(426);
+    expect(res.headers.get("X-Foxpad-Protocol")).toBe("1");
+    expect(res.headers.get("X-Foxpad-Min-Protocol")).toBe("1");
+    expect(await res.json()).toMatchObject({ code: "update_required", minProtocolVersion: 1 });
+  });
 });

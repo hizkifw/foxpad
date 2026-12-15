@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import type { ClientMsg, ServerMsg } from "../shared/protocol";
+import { CLOSE_UPDATE_REQUIRED, PROTOCOL_VERSION, type ClientMsg, type ServerMsg } from "../shared/protocol";
 import { fromBase64Url, toBase64Url } from "../shared/base64";
 import type { Env } from "./env";
 import { sha256Hex, timingSafeEqualStr } from "./http";
+import { getAppBuild, isClientVersionTooOld, minProtocolVersion } from "./version";
 
 /**
  * One Durable Object per vault. Zero-knowledge relay: stores opaque E2EE envelopes in SQLite and
@@ -63,6 +64,7 @@ export const CLOSE_AUTH_FAILED = 4001;
 export const CLOSE_AUTH_TIMEOUT = 4002;
 export const CLOSE_RATE_LIMITED = 4008;
 export const CLOSE_TOO_MANY = 4009;
+export { CLOSE_UPDATE_REQUIRED };
 
 interface Attachment {
   authed: boolean;
@@ -238,6 +240,19 @@ export class VaultSyncDO extends DurableObject<Env> {
   /* ---------------- handlers ---------------- */
 
   private async handleAuth(ws: WebSocket, att: Attachment, msg: Extract<ClientMsg, { t: "auth" }>) {
+    const minProto = minProtocolVersion(this.env);
+    if (isClientVersionTooOld(msg.protocolVersion, this.env)) {
+      const appBuild = await getAppBuild(this.env);
+      this.send(ws, {
+        t: "auth_err",
+        reason: "update_required",
+        code: "update_required",
+        minProtocolVersion: minProto,
+        ...(appBuild ? { appBuild } : {}),
+      });
+      this.closeSocket(ws, CLOSE_UPDATE_REQUIRED, "update required");
+      return;
+    }
     const token = msg.authToken;
     if (typeof token !== "string" || token.length < 16 || token.length > 512) {
       this.send(ws, { t: "auth_err", reason: "invalid token" });
@@ -264,7 +279,14 @@ export class VaultSyncDO extends DurableObject<Env> {
       att.authed = true;
       ws.serializeAttachment(att);
     }
-    this.send(ws, { t: "auth_ok", headSeq: this.headSeq() });
+    const appBuild = await getAppBuild(this.env);
+    this.send(ws, {
+      t: "auth_ok",
+      headSeq: this.headSeq(),
+      protocolVersion: PROTOCOL_VERSION,
+      minProtocolVersion: minProto,
+      ...(appBuild ? { appBuild } : {}),
+    });
   }
 
   private handlePull(ws: WebSocket, msg: Extract<ClientMsg, { t: "pull" }>) {
