@@ -32,7 +32,7 @@
  *   ids in meta.purgedDocs is swept at startup (crash between the catalog write and the state deletion).
  */
 import * as Y from "yjs";
-import { PURGED_DOCS_CAP, type FoxpadDB } from "./idb";
+import { PURGED_DOCS_CAP, type FoxpadDB, type MetaRecord, type OutboxRecord } from "./idb";
 
 export const CATALOG_ID = "catalog";
 export const REMOTE_ORIGIN: unique symbol = Symbol("foxpad:remote");
@@ -84,6 +84,12 @@ export interface VaultOptions {
   tabs?: TabLink;
   /** Follower: how long to wait for the leader's answer to a state request (default 1000ms). */
   tabTimeoutMs?: number;
+  /** Optional pre-read boot data (avoids redundant IDB transactions on startup). */
+  initialMeta?: MetaRecord;
+  initialCatalog?: { state?: Uint8Array; outbox: OutboxRecord[] };
+  prefetchedDoc?: { docId: string; state?: Uint8Array; outbox: OutboxRecord[] };
+  /** Skip running sweepPurged() during Vault.open(); caller should invoke vault.sweepPurged() after first paint. */
+  deferSweep?: boolean;
 }
 
 interface LoadedDoc {
@@ -133,6 +139,11 @@ export class Vault {
   /** Tab updates that arrived while a doc was loading (applied once it is registered). */
   private readonly tabBuffer = new Map<string, Uint8Array[]>();
   private readonly stateWaiters = new Map<string, () => void>();
+  /** One-shot pre-read doc data from readBootSnapshot(), consumed on first loadInto(). */
+  private readonly prefetched = new Map<string, { state?: Uint8Array; outbox: OutboxRecord[] }>();
+  /** Highest outbox id written per doc in this session (used to prune redundant local-only outbox rows after save). */
+  private readonly lastOutboxId = new Map<string, number>();
+  private localOnly = false;
   private reqCounter = 0;
   private unsubTabs: (() => void) | null = null;
   private readonly onPageHide = () => void this.flush().catch(logError);
@@ -154,7 +165,15 @@ export class Vault {
   static async open(db: FoxpadDB, opts: VaultOptions = {}): Promise<Vault> {
     const v = new Vault(db, opts);
     if (opts.tabs && v._role !== "solo") v.unsubTabs = opts.tabs.subscribe((m) => v.handleTabMessage(m));
-    for (const id of (await db.getMeta()).purgedDocs ?? []) v.purged.add(id);
+    if (opts.initialCatalog) v.prefetched.set(CATALOG_ID, opts.initialCatalog);
+    if (opts.prefetchedDoc) {
+      v.prefetched.set(opts.prefetchedDoc.docId, {
+        state: opts.prefetchedDoc.state,
+        outbox: opts.prefetchedDoc.outbox,
+      });
+    }
+    const meta = opts.initialMeta ?? (await db.getMeta());
+    for (const id of meta.purgedDocs ?? []) v.purged.add(id);
     await v.loadInto(CATALOG_ID, v.catalog);
     v.docsMap.observe((ev, tr) => {
       for (const [key, change] of ev.changes.keys) {
@@ -165,9 +184,17 @@ export class Vault {
     if (v._role === "follower") await v.requestState(CATALOG_ID);
     else {
       v.attachPersistence();
-      await v.sweepPurged().catch(logError);
+      if (!opts.deferSweep) await v.sweepPurged().catch(logError);
     }
     return v;
+  }
+
+  /**
+   * When true (device has sync off and has never synced), outbox rows already folded into a persisted doc
+   * snapshot are pruned right after `putDocState` succeeds so startup doesn't replay stale outbox logs.
+   */
+  setLocalOnly(on: boolean): void {
+    this.localOnly = on;
   }
 
   get role(): VaultRole {
@@ -515,8 +542,8 @@ export class Vault {
   }
 
   /** Leader/solo: delete stored state left behind by an interrupted purge. */
-  private async sweepPurged(): Promise<void> {
-    if (this.purged.size === 0) return;
+  async sweepPurged(): Promise<void> {
+    if (this.closed || this._role === "follower" || this.purged.size === 0) return;
     for (const id of await this.db.listDocStateIds()) {
       if (id === CATALOG_ID || !this.purged.has(id) || this.docsMap.has(id) || this.loaded.has(id)) continue;
       await this.run(id, async () => {
@@ -586,6 +613,7 @@ export class Vault {
   async applyRemoteUpdate(docId: string, update: Uint8Array): Promise<void> {
     this.assertOpen();
     if (this.purged.has(docId)) return; // stale rows of a purged doc: never resurrect its local state
+    this.prefetched.delete(docId);
     await this.run(docId, async () => {
       if (this.purged.has(docId)) return;
       const l = this.loaded.get(docId);
@@ -692,7 +720,16 @@ export class Vault {
 
   /** Applies stored state + outbox updates for docId to `ydoc`; returns the number of outbox records merged. */
   private async hydrate(docId: string, ydoc: Y.Doc): Promise<number> {
-    const [state, outbox] = await Promise.all([this.db.getDocState(docId), this.db.listOutboxForDoc(docId)]);
+    const pre = this.prefetched.get(docId);
+    let state: Uint8Array | undefined;
+    let outbox: OutboxRecord[];
+    if (pre) {
+      this.prefetched.delete(docId);
+      state = pre.state;
+      outbox = pre.outbox;
+    } else {
+      [state, outbox] = await Promise.all([this.db.getDocState(docId), this.db.listOutboxForDoc(docId)]);
+    }
     const orphan = this.orphanStates.get(docId);
     ydoc.transact(() => {
       if (state) Y.applyUpdate(ydoc, state, REMOTE_ORIGIN);
@@ -756,7 +793,10 @@ export class Vault {
 
   private enqueueOutbox(docId: string, update: Uint8Array): void {
     this.outboxQueue = this.outboxQueue
-      .then(() => this.db.addOutbox(docId, update))
+      .then(async () => {
+        const id = await this.db.addOutbox(docId, update);
+        this.lastOutboxId.set(docId, id);
+      })
       .then(
         () => true,
         async (e: unknown) => {
@@ -843,11 +883,15 @@ export class Vault {
       l.timer = null;
     }
     l.dirty = false;
+    const upToId = this.localOnly ? this.lastOutboxId.get(docId) : undefined;
     try {
       await this.db.putDocState(docId, Y.encodeStateAsUpdate(l.ydoc));
     } catch (e) {
       l.dirty = true;
       throw e;
+    }
+    if (this.localOnly && upToId !== undefined && !this.closed) {
+      void this.db.deleteOutboxForDocUpTo(docId, upToId).catch(logError);
     }
   }
 

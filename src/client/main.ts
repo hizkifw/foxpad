@@ -9,11 +9,11 @@ import type * as Y from "yjs";
 import { fromBase64Url, toBase64Url } from "../shared/base64";
 import { syncPath } from "../shared/protocol";
 import type { FontChoice, SyncStatus, SyncStatusSource, Theme } from "./app-context";
-import { deriveVaultKeys, generateVaultKey } from "./crypto/e2ee";
+import type { VaultKeys } from "./crypto/e2ee";
 import { createEditor, preloadVim, type EditorHandle, type VimMode, type VimPluginState } from "./editor/core";
 import { createToolbar } from "./editor/toolbar";
 import { installMarkdownDrop, pickMarkdownFiles } from "./io/markdown-files";
-import { FoxpadDB, syncEnabledOf, type MetaRecord } from "./storage/idb";
+import { FoxpadDB, hasSyncedBefore, syncEnabledOf, type MetaRecord } from "./storage/idb";
 import { Vault, type DocMeta, type TabLink, type VaultWire } from "./storage/vault";
 import type { SyncClient } from "./sync/client";
 import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type VaultChange } from "./tabs";
@@ -31,8 +31,33 @@ const MOBILE = "(max-width: 759px)";
 const THEME_COLORS = { light: "#ffffff", dark: "#1c1b1a" };
 /** sessionStorage key: a device link pasted into an open tab survives exactly one reload. */
 const PAIR_STASH = "foxpad:pair";
+/** localStorage key: last active doc id, used to prefetch its state in the initial readonly IDB transaction. */
+const ACTIVE_DOC_CACHE = "foxpad:active-doc";
 /** How long a new tab waits for the vault lock before booting as a follower (covers the reload hand-over). */
 const LOCK_WAIT_MS = 400;
+
+function readLocal(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeLocal(key: string, value: string | null): void {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    /* private mode / quota */
+  }
+}
+
+function generateRawVaultKey(): Uint8Array {
+  const out = new Uint8Array(32);
+  crypto.getRandomValues(out);
+  return out;
+}
 
 /* ---------------- device link capture (synchronous, before anything else) ---------------- */
 
@@ -175,8 +200,8 @@ async function start(): Promise<void> {
   channel?.addEventListener("message", (e: MessageEvent<TabMessage>) => {
     if (e.data?.t === "vault-changed") location.reload();
   });
-  const { role, becameLeader } = await electLeader();
-  await boot(toast, pairHash, role, becameLeader);
+  const [{ role, becameLeader }, db] = await Promise.all([electLeader(), FoxpadDB.open()]);
+  await boot(toast, pairHash, role, becameLeader, db);
 }
 
 /* ---------------- boot ---------------- */
@@ -186,18 +211,26 @@ async function boot(
   pairHash: string | null,
   initialRole: Role,
   becameLeader: Promise<void>,
+  db: FoxpadDB,
 ): Promise<void> {
   let role = initialRole;
   root.dataset.tabRole = role; // informational (tests, debugging)
   const channel = role === "solo" ? null : tabChannel();
-  const db = await FoxpadDB.open();
 
-  // Atomic: two tabs racing on first launch end up with the same key.
-  const candidateKey = toBase64Url(generateVaultKey());
-  const storedKey = await db.ensureVaultKey(candidateKey);
+  const hintActiveDocId = readLocal(ACTIVE_DOC_CACHE) ?? undefined;
+  const snap = await db.readBootSnapshot(hintActiveDocId);
+  let meta = snap.meta;
+  let storedKey = meta.vaultKey;
   /** True only on this device's very first launch (this tab created the vault key). */
-  const freshDevice = storedKey === candidateKey;
-  let meta = await db.getMeta();
+  let freshDevice = false;
+  if (!storedKey) {
+    // Atomic: two tabs racing on first launch end up with the same key.
+    const candidateKey = toBase64Url(generateRawVaultKey());
+    storedKey = await db.ensureVaultKey(candidateKey);
+    freshDevice = storedKey === candidateKey;
+    meta = { ...meta, vaultKey: storedKey };
+  }
+  let persistedActiveDocId = meta.activeDocId;
   applyTheme(meta.theme ?? "system");
   applyFont(meta.font ?? "sans");
   let vimEnabled = !!meta.vimMode;
@@ -205,11 +238,34 @@ async function boot(
   let autoPunctuationEnabled = !!meta.autoPunctuation;
 
   const vaultKey = fromBase64Url(storedKey);
-  const keys = await deriveVaultKeys(vaultKey);
+  let derivedKeys: VaultKeys | null = null;
+  let keysPromise: Promise<VaultKeys> | null = null;
+  function getKeys(): Promise<VaultKeys> {
+    if (derivedKeys) return Promise.resolve(derivedKeys);
+    keysPromise ??= import("./crypto/e2ee")
+      .then(({ deriveVaultKeys }) => deriveVaultKeys(vaultKey))
+      .then((k) => {
+        derivedKeys = k;
+        return k;
+      })
+      .catch((err) => {
+        keysPromise = null;
+        throw err;
+      });
+    return keysPromise;
+  }
+
   const vault = await Vault.open(db, {
     initDocFromMarkdown: async (ydoc, md) => (await loadMarkdownIO()).markdownIntoYDoc(md, ydoc),
     role,
     tabs: channel ? vaultTabLink(channel) : undefined,
+    initialMeta: meta,
+    initialCatalog: { state: snap.catalogState, outbox: snap.catalogOutbox },
+    prefetchedDoc:
+      snap.activeDocId && snap.activeDocId === meta.activeDocId
+        ? { docId: snap.activeDocId, state: snap.activeState, outbox: snap.activeOutbox ?? [] }
+        : undefined,
+    deferSweep: true,
   });
   const syncStatus = new StatusHub();
   // The exact sync status stays observable (debugging, E2E tests) without a visible pill in the top bar.
@@ -233,6 +289,7 @@ async function boot(
     if (stopped) return;
     syncWanted = on;
     if (on) {
+      vault.setLocalOnly(false);
       if (sync) {
         sync.start();
         const s = sync.status;
@@ -240,8 +297,8 @@ async function boot(
         channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
       } else if (!syncLoading) {
         syncLoading = true;
-        void import("./sync/client")
-          .then(({ SyncClient: SyncClientCtor }) => {
+        void Promise.all([import("./sync/client"), getKeys()])
+          .then(([{ SyncClient: SyncClientCtor }, keys]) => {
             syncLoading = false;
             if (stopped || !syncWanted) return;
             if (!sync) {
@@ -298,7 +355,7 @@ async function boot(
   }
 
   /** Leader-only work: storage error toasts, sync, answering followers. */
-  async function becomeLeaderDuties(): Promise<void> {
+  async function becomeLeaderDuties(initialMeta?: MetaRecord): Promise<void> {
     let lastStorageToast = 0;
     vault.onError(() => {
       if (Date.now() - lastStorageToast < 30_000) return;
@@ -307,13 +364,16 @@ async function boot(
     });
     try {
       if (pendingSyncRequest !== null) await db.setMeta({ syncEnabled: pendingSyncRequest });
+      const hadPending = pendingSyncRequest !== null;
       pendingSyncRequest = null;
-      const m = await db.getMeta();
+      const m = hadPending || !initialMeta ? await db.getMeta() : initialMeta;
       const { enabled, migrated } = syncEnabledOf(m);
       if (migrated) await db.setMeta({ syncEnabled: true }); // device synced before this flag existed
       // A follower's request may have been handled meanwhile; the latest one wins.
-      setSyncRunning(syncWanted ?? enabled);
-      if (!enabled && !m.syncedOnce) void pruneRedundantOutbox();
+      const effective = syncWanted ?? enabled;
+      vault.setLocalOnly(!effective && !hasSyncedBefore(m));
+      setSyncRunning(effective);
+      if (!effective && !m.syncedOnce) void pruneRedundantOutbox();
     } catch (err) {
       console.warn("[foxpad] couldn't read the sync setting", err);
       setSyncRunning(false);
@@ -346,8 +406,6 @@ async function boot(
       root.dataset.tabRole = role;
       await becomeLeaderDuties();
     });
-  } else {
-    await becomeLeaderDuties();
   }
 
   /** Meta (preferences) writes: only the leader writes to IndexedDB. */
@@ -361,6 +419,7 @@ async function boot(
     if (stopped) return;
     stopped = true;
     sync?.stop();
+    writeLocal(ACTIVE_DOC_CACHE, null);
     try {
       await (await loadSettings()).applyVaultChange({ db, vault }, op);
     } catch (err) {
@@ -610,8 +669,12 @@ async function boot(
     syncShareButton();
     renderBreadcrumbs();
     expandAncestors(id);
-    sidebar?.render();
-    writeMeta({ activeDocId: id });
+    if (!mobile.matches || drawerOpen) sidebar?.render();
+    writeLocal(ACTIVE_DOC_CACHE, id);
+    if (persistedActiveDocId !== id) {
+      persistedActiveDocId = id;
+      writeMeta({ activeDocId: id });
+    }
     if (focus) editor.focus();
   }
 
@@ -707,6 +770,7 @@ async function boot(
   mobile.addEventListener("change", () => {
     drawerOpen = false;
     syncSidebar();
+    if (!mobile.matches) sidebar?.render();
   });
   scrim.addEventListener("click", () => toggleSidebar(false));
   toggleBtn.addEventListener("click", () => toggleSidebar());
@@ -715,7 +779,10 @@ async function boot(
     if (mobile.matches) {
       drawerOpen = force ?? !drawerOpen;
       syncSidebar();
-      if (drawerOpen) sidebarEl.querySelector<HTMLElement>(".fp-doc-active .fp-doc-open, .fp-sb-new")?.focus();
+      if (drawerOpen) {
+        sidebar?.render();
+        sidebarEl.querySelector<HTMLElement>(".fp-doc-active .fp-doc-open, .fp-sb-new")?.focus();
+      }
       return;
     }
     const next = !(force ?? collapsed);
@@ -800,7 +867,10 @@ async function boot(
   const shell: Shell = {
     db,
     vault,
-    keys,
+    get keys(): VaultKeys {
+      if (!derivedKeys) throw new Error("vault keys not derived yet");
+      return derivedKeys;
+    },
     vaultKey,
     sync: syncStatus,
     setSyncEnabled,
@@ -989,8 +1059,8 @@ async function boot(
       shell.setAutoPunctuation(next);
       toast(next ? "Auto punctuation on." : "Auto punctuation off.");
     },
-    openSettings: () => void loadSettings().then((m) => m.openSettings(shell), onLoadError),
-    openPublish: (id) => void loadSettings().then((m) => m.openPublishDialog(shell, id), onLoadError),
+    openSettings: () => void Promise.all([loadSettings(), getKeys()]).then(([m]) => m.openSettings(shell), onLoadError),
+    openPublish: (id) => void Promise.all([loadSettings(), getKeys()]).then(([m]) => m.openPublishDialog(shell, id), onLoadError),
     openPalette: () => openPalette(),
     print() {
       commitTitleNow();
@@ -999,7 +1069,7 @@ async function boot(
   };
 
   /** Unified "Link a device…" dialog (defaults to Scan or paste from the palette and first-run hint). */
-  const openJoinLink = () => void loadSettings().then((m) => m.openLinkDialog(shell, { tab: "join" }), onLoadError);
+  const openJoinLink = () => void Promise.all([loadSettings(), getKeys()]).then(([m]) => m.openLinkDialog(shell, { tab: "join" }), onLoadError);
 
   /* ---------- command palette (lazy-loaded on first open) ---------- */
   let palette: PaletteHandle | null = null;
@@ -1050,7 +1120,8 @@ async function boot(
     );
   }
 
-  sidebar = createSidebar(sidebarEl, shell);
+  const deferSidebar = mobile.matches;
+  sidebar = createSidebar(sidebarEl, shell, { deferInitialRender: deferSidebar });
   installSyncErrorToast(syncStatus, { toast, openSettings: () => shell.openSettings() });
   syncSidebar();
   $("fp-empty-new").addEventListener("click", () => void shell.newDoc());
@@ -1100,16 +1171,15 @@ async function boot(
     true,
   );
 
-  /* ---------- drag & drop import ---------- */
-  installMarkdownDrop(document.body, (files) => void shell.importMarkdown(files));
-
   /* ---------- device link ---------- */
   // Same confirmation flow as Settings → Sync → Scan QR code / Paste link (settings.ts linkDevice).
-  if (pairHash) await (await loadSettings()).linkDevice(shell, pairHash, () => showEmpty("Linking device…"));
+  if (pairHash) {
+    const [settings] = await Promise.all([loadSettings(), getKeys()]);
+    await settings.linkDevice(shell, pairHash, () => showEmpty("Linking device…"));
+  }
 
   /* ---------- initial document ---------- */
   document.getElementById("fp-loading")?.remove();
-  meta = await db.getMeta();
   const docs = vault.listDocs();
   const remembered = meta.activeDocId ? vault.getMeta(meta.activeDocId) : undefined;
   // Only the writing tab creates the Welcome doc (a follower may simply not have heard from the leader yet).
@@ -1128,9 +1198,24 @@ async function boot(
   // Catalog changes that arrived from sync while booting are handled now.
   booted = true;
   if (!current && vault.listDocs().length) openFallback();
-  void import("./ui/link-hint")
-    .then(({ installLinkHint }) => installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openJoinLink }))
-    .catch((err) => console.warn("[foxpad] couldn't load link hint", err));
+
+  /* ---------- deferred post-paint startup (sync, purge sweep, mobile sidebar, drag-drop, link hint) ---------- */
+  const runAfterPaint = () => {
+    if (stopped) return;
+    if (role !== "follower") {
+      void becomeLeaderDuties(meta);
+      void vault.sweepPurged().catch((err) => console.warn("[foxpad] purge sweep failed", err));
+    }
+    if (deferSidebar) sidebar?.render();
+    installMarkdownDrop(document.body, (files) => void shell.importMarkdown(files));
+    if (!hasSyncedBefore(meta) && vault.listDocs({ includeDeleted: true }).length <= 1) {
+      void import("./ui/link-hint")
+        .then(({ installLinkHint }) => installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openJoinLink }))
+        .catch((err) => console.warn("[foxpad] couldn't load link hint", err));
+    }
+  };
+  // Yield one macrotask so the initial editor frame paints immediately; works in background tabs too.
+  setTimeout(runAfterPaint, 0);
 }
 
 start().catch((err) => {

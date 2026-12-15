@@ -796,6 +796,59 @@ describe("Vault leader/follower tabs", () => {
     await until(() => !!third.getMeta(id), "catalog re-sent");
     await until(async () => (await third.getDocText(id)) === "only in tab 2", "doc re-sent");
   });
+
+  it("readBootSnapshot hydrates catalog and prefetched active doc without extra IDB reads", async () => {
+    const name = `foxpad-boot-snap-${Math.random().toString(36).slice(2)}`;
+    const db1 = await freshDb(name);
+    const v1 = await openVault(db1);
+    const id = await v1.createDoc({ title: "Cached Note" });
+    appendParagraph(await v1.openDoc(id), "fast launch");
+    await v1.flush();
+    await db1.setMeta({ activeDocId: id, theme: "dark" });
+    await v1.close();
+    db1.close();
+
+    const db2 = await freshDb(name);
+    const snap = await db2.readBootSnapshot(id);
+    expect(snap.meta.activeDocId).toBe(id);
+    expect(snap.meta.theme).toBe("dark");
+    expect(snap.catalogState).toBeInstanceOf(Uint8Array);
+    expect(snap.activeState).toBeInstanceOf(Uint8Array);
+
+    let extraReads = 0;
+    const origGetDoc = db2.getDocState.bind(db2);
+    db2.getDocState = async (docId) => {
+      extraReads++;
+      return origGetDoc(docId);
+    };
+    const v2 = await openVault(db2, {
+      initialMeta: snap.meta,
+      initialCatalog: { state: snap.catalogState, outbox: snap.catalogOutbox },
+      prefetchedDoc: { docId: id, state: snap.activeState, outbox: snap.activeOutbox ?? [] },
+      deferSweep: true,
+    });
+    const ydoc = await v2.openDoc(id);
+    expect(v2.getMeta(id)?.title).toBe("Cached Note");
+    expect(fragmentTextOf(ydoc)).toBe("fast launch");
+    expect(extraReads).toBe(0);
+  });
+
+  it("setLocalOnly prunes outbox rows for a doc once its compacted state is saved", async () => {
+    const db = await freshDb();
+    const v = await openVault(db, { saveDelayMs: 10 });
+    v.setLocalOnly(true);
+    const id = await v.createDoc({ title: "Local" });
+    appendParagraph(await v.openDoc(id), "hello");
+    await v.flush();
+    await until(async () => (await db.listOutboxForDoc(id)).length === 0, "local-only outbox pruned");
+    expect(await db.getDocState(id)).toBeInstanceOf(Uint8Array);
+
+    // Turning localOnly off keeps outbox records for sync.
+    v.setLocalOnly(false);
+    appendParagraph(await v.openDoc(id), "synced later");
+    await v.flush();
+    expect((await db.listOutboxForDoc(id)).length).toBeGreaterThan(0);
+  });
 });
 
 function fragmentTextOf(ydoc: Y.Doc): string {

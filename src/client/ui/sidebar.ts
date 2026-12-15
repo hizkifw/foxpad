@@ -33,7 +33,11 @@ const DOC_DRAG_MIME = "application/x-foxpad-doc";
 /** Focusable controls inside a row whose focus survives a re-render. */
 const KEEP_FOCUS = [".fp-doc-open", ".fp-doc-add", ".fp-doc-more", ".fp-doc-toggle"];
 
-export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
+export function createSidebar(
+  root: HTMLElement,
+  shell: Shell,
+  opts: { deferInitialRender?: boolean } = {},
+): SidebarHandle {
   const { vault } = shell;
 
   const settingsBtn = h("button", { type: "button", class: "fp-icon-btn", "aria-label": "Settings", title: "Settings" }, svgIcon(ICON.gear));
@@ -588,7 +592,7 @@ export function createSidebar(root: HTMLElement, shell: Shell): SidebarHandle {
 
   const unsub = vault.onCatalogChange(scheduleRender);
   const tick = setInterval(render, 60_000);
-  render();
+  if (!opts.deferInitialRender) render();
 
   return {
     render: scheduleRender,

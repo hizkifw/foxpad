@@ -68,6 +68,15 @@ export interface DocStateRecord {
   updatedAt: number;
 }
 
+export interface BootSnapshot {
+  meta: MetaRecord;
+  catalogState: Uint8Array | undefined;
+  catalogOutbox: OutboxRecord[];
+  activeDocId?: string;
+  activeState?: Uint8Array;
+  activeOutbox?: OutboxRecord[];
+}
+
 export const DB_NAME = "foxpad-v1";
 const DB_VERSION = 1;
 const META_KEY = "meta";
@@ -148,6 +157,41 @@ export class FoxpadDB {
     const tx = this.tx("meta", "readonly");
     const rec = (await req(tx.objectStore("meta").get(META_KEY))) as MetaRecord | undefined;
     return { lastSeenSeq: 0, ...(rec ?? {}) };
+  }
+
+  /**
+   * Reads meta, catalog state+outbox, and (optionally) the last active doc's state+outbox in a single
+   * readonly multi-store transaction to avoid a serial IDB waterfall during app boot.
+   */
+  async readBootSnapshot(hintActiveDocId?: string): Promise<BootSnapshot> {
+    const tx = this.tx(["meta", "docs", "outbox"], "readonly");
+    const metaStore = tx.objectStore("meta");
+    const docsStore = tx.objectStore("docs");
+    const outboxIdx = tx.objectStore("outbox").index("docId");
+    const metaP = req(metaStore.get(META_KEY)) as Promise<MetaRecord | undefined>;
+    const catStateP = req(docsStore.get("catalog")) as Promise<DocStateRecord | undefined>;
+    const catOutboxP = req(outboxIdx.getAll("catalog")) as Promise<OutboxRecord[]>;
+    const docStateP = hintActiveDocId
+      ? (req(docsStore.get(hintActiveDocId)) as Promise<DocStateRecord | undefined>)
+      : Promise.resolve(undefined);
+    const docOutboxP = hintActiveDocId
+      ? (req(outboxIdx.getAll(hintActiveDocId)) as Promise<OutboxRecord[]>)
+      : Promise.resolve(undefined);
+    const [rec, catState, catOutbox, docState, docOutbox] = await Promise.all([
+      metaP,
+      catStateP,
+      catOutboxP,
+      docStateP,
+      docOutboxP,
+    ]);
+    return {
+      meta: { lastSeenSeq: 0, ...(rec ?? {}) },
+      catalogState: catState?.state,
+      catalogOutbox: catOutbox ?? [],
+      ...(hintActiveDocId
+        ? { activeDocId: hintActiveDocId, activeState: docState?.state, activeOutbox: docOutbox ?? [] }
+        : {}),
+    };
   }
 
   /** Read-modify-write in a single transaction. Keys set to undefined are removed. */
@@ -260,6 +304,16 @@ export class FoxpadDB {
     const keys = await req(idx.getAllKeys(docId));
     const store = tx.objectStore("outbox");
     for (const k of keys) store.delete(k);
+    await txDone(tx);
+  }
+
+  /** Drops outbox records for `docId` with `id <= maxId` (caller must already have persisted state containing them). */
+  async deleteOutboxForDocUpTo(docId: string, maxId: number): Promise<void> {
+    const tx = this.tx("outbox", "readwrite");
+    const idx = tx.objectStore("outbox").index("docId");
+    const keys = (await req(idx.getAllKeys(docId))) as number[];
+    const store = tx.objectStore("outbox");
+    for (const k of keys) if (k <= maxId) store.delete(k);
     await txDone(tx);
   }
 
