@@ -125,10 +125,18 @@ function tableCellParagraphRule(state: StateCore): void {
   state.tokens = out;
 }
 
-const md = new MarkdownIt("default", { html: false, linkify: false, typographer: false, breaks: false });
-md.disable(["image"]);
-md.core.ruler.push("fp_task_lists", taskListRule);
-md.core.ruler.push("fp_table_cells", tableCellParagraphRule);
+let cachedParser: MarkdownParser | null = null;
+
+function getParser(): MarkdownParser {
+  if (!cachedParser) {
+    const md = new MarkdownIt("default", { html: false, linkify: false, typographer: false, breaks: false });
+    md.disable(["image"]);
+    md.core.ruler.push("fp_task_lists", taskListRule);
+    md.core.ruler.push("fp_table_cells", tableCellParagraphRule);
+    cachedParser = new MarkdownParser(schema, md, parseSpec);
+  }
+  return cachedParser;
+}
 
 function listIsTight(tokens: ArrayLike<{ type: string; hidden: boolean }>, i: number): boolean {
   while (++i < tokens.length) {
@@ -174,10 +182,8 @@ const parseSpec: Record<string, ParseSpec> = {
   code_inline: { mark: "code", noCloseToken: true },
 };
 
-const parser = new MarkdownParser(schema, md, parseSpec);
-
 export function parseMarkdown(markdown: string): PMNode {
-  const doc = parser.parse(markdown.replace(/\r\n?/g, "\n"));
+  const doc = getParser().parse(markdown.replace(/\r\n?/g, "\n"));
   // An empty markdown string yields an empty doc; give it a paragraph so it is valid for editing.
   if (doc.childCount === 0) return schema.topNodeType.createAndFill()!;
   return doc;

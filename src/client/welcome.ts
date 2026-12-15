@@ -3,7 +3,6 @@
  * linked devices don't accumulate duplicate Welcome docs).
  */
 import * as Y from "yjs";
-import { markdownIntoYDoc } from "./io/markdown-io";
 import { FRAGMENT, fragmentText, type Vault } from "./storage/vault";
 import { MOD, SHIFT } from "./ui/shell";
 
@@ -44,6 +43,7 @@ export async function isUntouchedWelcome(vault: Vault, id: string): Promise<bool
   const meta = vault.getMeta(id);
   if (!meta || meta.title !== WELCOME_TITLE) return false;
   if (templateText === null) {
+    const { markdownIntoYDoc } = await import("./io/markdown-io");
     const tmp = new Y.Doc();
     markdownIntoYDoc(WELCOME_MD, tmp);
     templateText = fragmentText(tmp.getXmlFragment(FRAGMENT));

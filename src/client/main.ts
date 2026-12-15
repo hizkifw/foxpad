@@ -1,7 +1,6 @@
 /**
  * Foxpad app shell bootstrap: storage + keys + sync, editor/toolbar/sidebar/palette wiring, theme, shortcuts.
  */
-import "./editor/vim/vim.css";
 import "./styles/editor.css";
 import "./styles/main.css";
 import "./styles/print.css";
@@ -9,38 +8,25 @@ import "./styles/print.css";
 import type * as Y from "yjs";
 import { fromBase64Url, toBase64Url } from "../shared/base64";
 import { syncPath } from "../shared/protocol";
-import type { FontChoice, Theme } from "./app-context";
+import type { FontChoice, SyncStatus, SyncStatusSource, Theme } from "./app-context";
 import { deriveVaultKeys, generateVaultKey } from "./crypto/e2ee";
-import { createEditor, type EditorHandle, type VimMode, type VimPluginState } from "./editor/index";
+import { createEditor, preloadVim, type EditorHandle, type VimMode, type VimPluginState } from "./editor/core";
 import { createToolbar } from "./editor/toolbar";
-import {
-  downloadMarkdown,
-  installMarkdownDrop,
-  markdownIntoYDoc,
-  pickMarkdownFiles,
-  splitTitleFromMarkdown,
-  yDocToMarkdown,
-} from "./io/markdown-io";
-import { FoxpadDB } from "./storage/idb";
-import { Vault } from "./storage/vault";
-import { SyncClient } from "./sync/client";
-import type { SyncStatus, SyncStatusSource } from "./app-context";
-import { syncEnabledOf, type MetaRecord } from "./storage/idb";
-import type { DocMeta, TabLink, VaultWire } from "./storage/vault";
+import { installMarkdownDrop, pickMarkdownFiles } from "./io/markdown-files";
+import { FoxpadDB, syncEnabledOf, type MetaRecord } from "./storage/idb";
+import { Vault, type DocMeta, type TabLink, type VaultWire } from "./storage/vault";
+import type { SyncClient } from "./sync/client";
 import { LOCK_NAME, announceVaultChanged, tabChannel, type TabMessage, type VaultChange } from "./tabs";
-import { choiceDialog, confirmDialog } from "./ui/dialog";
-import { createPalette, registerCommand } from "./ui/palette";
+import { ancestorIds } from "./ui/doc-tree";
+import type { PaletteHandle } from "./ui/palette";
 import { DocTextCache, MOD, createToaster, isMac, type Shell } from "./ui/shell";
 import { createSidebar } from "./ui/sidebar";
-import { ancestorIds } from "./ui/doc-tree";
-import { openMoveDialog } from "./ui/move-dialog";
 import { installSyncErrorToast } from "./ui/sync-toast";
-import { installLinkHint } from "./ui/link-hint";
-import { WELCOME_MD, WELCOME_TITLE, isUntouchedWelcome } from "./welcome";
 
 const UNTITLED = "Untitled";
-/** Settings / pairing / publishing / zip / QR are loaded on demand to keep the startup bundle small. */
+/** Settings / pairing / publishing / zip / QR / markdown / dialogs are loaded on demand to keep startup fast. */
 const loadSettings = () => import("./ui/settings");
+const loadMarkdownIO = () => import("./io/markdown-io");
 const MOBILE = "(max-width: 759px)";
 const THEME_COLORS = { light: "#ffffff", dark: "#1c1b1a" };
 /** sessionStorage key: a device link pasted into an open tab survives exactly one reload. */
@@ -215,12 +201,13 @@ async function boot(
   applyTheme(meta.theme ?? "system");
   applyFont(meta.font ?? "sans");
   let vimEnabled = !!meta.vimMode;
+  if (vimEnabled) void preloadVim();
   let autoPunctuationEnabled = !!meta.autoPunctuation;
 
   const vaultKey = fromBase64Url(storedKey);
   const keys = await deriveVaultKeys(vaultKey);
   const vault = await Vault.open(db, {
-    initDocFromMarkdown: (ydoc, md) => markdownIntoYDoc(md, ydoc),
+    initDocFromMarkdown: async (ydoc, md) => (await loadMarkdownIO()).markdownIntoYDoc(md, ydoc),
     role,
     tabs: channel ? vaultTabLink(channel) : undefined,
   });
@@ -231,6 +218,7 @@ async function boot(
     root.dataset.sync = s;
   });
   let sync: SyncClient | null = null;
+  let syncLoading = false;
   let stopped = false;
 
   /**
@@ -245,18 +233,38 @@ async function boot(
     if (stopped) return;
     syncWanted = on;
     if (on) {
-      if (!sync) {
-        const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${syncPath(keys.vaultId)}`;
-        sync = new SyncClient({ vault, keys, url: wsUrl });
-        sync.onStatus((s) => {
-          syncStatus.set(s);
-          channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
-        });
+      if (sync) {
+        sync.start();
+        const s = sync.status;
+        syncStatus.set(s);
+        channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
+      } else if (!syncLoading) {
+        syncLoading = true;
+        void import("./sync/client")
+          .then(({ SyncClient: SyncClientCtor }) => {
+            syncLoading = false;
+            if (stopped || !syncWanted) return;
+            if (!sync) {
+              const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${syncPath(keys.vaultId)}`;
+              sync = new SyncClientCtor({ vault, keys, url: wsUrl });
+              sync.onStatus((s) => {
+                syncStatus.set(s);
+                channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
+              });
+            }
+            sync.start();
+            const s = sync.status;
+            syncStatus.set(s);
+            channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
+          })
+          .catch((err) => {
+            syncLoading = false;
+            console.warn("[foxpad] couldn't load sync client", err);
+          });
       }
-      sync.start();
-    } else {
-      sync?.stop();
+      return;
     }
+    sync?.stop();
     const s = sync?.status ?? "local";
     syncStatus.set(s);
     channel?.postMessage({ t: "status", status: s } satisfies TabMessage);
@@ -722,7 +730,7 @@ async function boot(
   const toolbar = createToolbar($("fp-toolbar"), () => current?.editor.view ?? null);
 
   async function docMarkdown(id: string): Promise<string> {
-    const ydoc = await acquire(id);
+    const [{ yDocToMarkdown }, ydoc] = await Promise.all([loadMarkdownIO(), acquire(id)]);
     try {
       return yDocToMarkdown(ydoc);
     } finally {
@@ -840,7 +848,7 @@ async function boot(
       toast(parentId ? `Moved ${what} into ${quoted(vault.getMeta(parentId)?.title ?? UNTITLED)}.` : `Moved ${what} to top level.`);
       return true;
     },
-    openMoveDialog: (id) => openMoveDialog(shell, id),
+    openMoveDialog: (id) => void import("./ui/move-dialog").then((m) => m.openMoveDialog(shell, id), onLoadError),
     isDocCollapsed: (id) => collapsedDocs.has(id),
     setDocCollapsed(id, isCollapsed) {
       if (isCollapsed) collapsedDocs.add(id);
@@ -851,6 +859,7 @@ async function boot(
     async importMarkdown(files) {
       files ??= await pickMarkdownFiles();
       if (!files.length) return;
+      const { splitTitleFromMarkdown } = await loadMarkdownIO();
       let last: string | null = null;
       let count = 0;
       for (const f of files) {
@@ -873,7 +882,8 @@ async function boot(
     },
     async exportDoc(id) {
       const title = vault.getMeta(id)?.title ?? UNTITLED;
-      downloadMarkdown(title, await docMarkdown(id));
+      const [{ downloadMarkdown }, md] = await Promise.all([loadMarkdownIO(), docMarkdown(id)]);
+      downloadMarkdown(title, md);
     },
     renameDoc(id, title) {
       const clean = title.replace(/\s+/g, " ").trim() || UNTITLED;
@@ -889,6 +899,7 @@ async function boot(
         // A trashed doc would otherwise stay reachable at its published link.
         let unpublish = false;
         if (meta.publishedSlug) {
+          const { choiceDialog } = await import("./ui/dialog");
           const choice = await choiceDialog<"yes" | "no">({
             title: "Unpublish document?",
             message: `“${title}” is currently published. Unpublish it as well?`,
@@ -929,6 +940,7 @@ async function boot(
     async purgeDoc(id) {
       const meta = vault.getMeta(id);
       if (!meta || meta.deletedAt === null) return false;
+      const { confirmDialog } = await import("./ui/dialog");
       const ok = await confirmDialog({
         title: "Delete forever?",
         message:
@@ -946,6 +958,7 @@ async function boot(
       const ids = trashedDocs().map((d) => d.id);
       if (!ids.length) return false;
       const what = ids.length === 1 ? "1 document" : `${ids.length} documents`;
+      const { confirmDialog } = await import("./ui/dialog");
       const ok = await confirmDialog({
         title: "Empty trash?",
         message: `Permanently delete ${what}? This can't be undone and removes ${ids.length === 1 ? "it" : "them"} from all linked devices.`,
@@ -978,46 +991,69 @@ async function boot(
     },
     openSettings: () => void loadSettings().then((m) => m.openSettings(shell), onLoadError),
     openPublish: (id) => void loadSettings().then((m) => m.openPublishDialog(shell, id), onLoadError),
-    openPalette: () => palette.open(),
+    openPalette: () => openPalette(),
     print() {
       commitTitleNow();
       window.print();
     },
   };
 
-  const palette = createPalette(shell);
+  /** Unified "Link a device…" dialog (defaults to Scan or paste from the palette and first-run hint). */
+  const openJoinLink = () => void loadSettings().then((m) => m.openLinkDialog(shell, { tab: "join" }), onLoadError);
+
+  /* ---------- command palette (lazy-loaded on first open) ---------- */
+  let palette: PaletteHandle | null = null;
+  let paletteLoading: Promise<PaletteHandle> | null = null;
+  function openPalette(): void {
+    if (palette) {
+      palette.open();
+      return;
+    }
+    paletteLoading ??= import("./ui/palette")
+      .then(({ createPalette, registerCommand }) => {
+        const p = createPalette(shell);
+        const hasDoc = () => !!current;
+        registerCommand({ id: "new", title: "New document", keywords: "create add", run: () => shell.newDoc() });
+        registerCommand({ id: "sidebar", title: "Toggle sidebar", shortcut: `${MOD}\\`, run: () => toggleSidebar() });
+        registerCommand({ id: "theme", title: "Toggle theme", keywords: "dark light appearance mode", run: () => shell.toggleTheme() });
+        registerCommand({ id: "vim", title: "Toggle Vim mode", keywords: "vim modal keybindings normal insert visual editor", run: () => shell.toggleVimMode() });
+        registerCommand({
+          id: "auto-punctuation",
+          title: "Toggle auto punctuation",
+          keywords: "smart quotes curly dashes em en ellipsis arrows typography google docs",
+          run: () => shell.toggleAutoPunctuation(),
+        });
+        registerCommand({ id: "search", title: "Search documents", keywords: "find filter sidebar", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
+        registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });
+        registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });
+        registerCommand({ id: "export-all", title: "Export all (.zip)…", keywords: "backup download documents", run: () => shell.openSettings() });
+        registerCommand({ id: "print", title: "Print / Save PDF", keywords: "pdf", run: () => shell.print() });
+        registerCommand({ id: "publish", title: "Publish…", keywords: "share publish link current", when: hasDoc, run: () => shell.openPublish(current!.id) });
+        registerCommand({ id: "new-sub", title: "New sub-note", keywords: "child nested create add inside", when: hasDoc, run: () => shell.newDoc(current!.id) });
+        registerCommand({ id: "move", title: "Move document…", keywords: "nest parent folder tree hierarchy organize", when: hasDoc, run: () => shell.openMoveDialog(current!.id) });
+        registerCommand({ id: "rename", title: "Rename document", keywords: "title current", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
+        registerCommand({ id: "delete", title: "Move to trash", keywords: "delete remove current", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
+        registerCommand({ id: "empty-trash", title: "Empty trash…", keywords: "delete forever permanently purge", when: () => trashedDocs().length > 0, run: () => void shell.emptyTrash() });
+        registerCommand({ id: "settings", title: "Settings", keywords: "preferences sync device link font theme", run: () => shell.openSettings() });
+        registerCommand({ id: "link-device", title: "Link a device…", keywords: "pair sync scan qr code paste show this device link phone", run: openJoinLink });
+        palette = p;
+        return p;
+      })
+      .catch((err) => {
+        paletteLoading = null;
+        onLoadError(err);
+        throw err;
+      });
+    void paletteLoading.then(
+      (p) => p.open(),
+      () => {},
+    );
+  }
+
   sidebar = createSidebar(sidebarEl, shell);
   installSyncErrorToast(syncStatus, { toast, openSettings: () => shell.openSettings() });
   syncSidebar();
   $("fp-empty-new").addEventListener("click", () => void shell.newDoc());
-
-  /* ---------- palette commands ---------- */
-  const hasDoc = () => !!current;
-  registerCommand({ id: "new", title: "New document", keywords: "create add", run: () => shell.newDoc() });
-  registerCommand({ id: "sidebar", title: "Toggle sidebar", shortcut: `${MOD}\\`, run: () => toggleSidebar() });
-  registerCommand({ id: "theme", title: "Toggle theme", keywords: "dark light appearance mode", run: () => shell.toggleTheme() });
-  registerCommand({ id: "vim", title: "Toggle Vim mode", keywords: "vim modal keybindings normal insert visual editor", run: () => shell.toggleVimMode() });
-  registerCommand({
-    id: "auto-punctuation",
-    title: "Toggle auto punctuation",
-    keywords: "smart quotes curly dashes em en ellipsis arrows typography google docs",
-    run: () => shell.toggleAutoPunctuation(),
-  });
-  registerCommand({ id: "search", title: "Search documents", keywords: "find filter sidebar", run: () => (toggleSidebar(true), sidebar?.focusSearch()) });
-  registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });
-  registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });
-  registerCommand({ id: "export-all", title: "Export all (.zip)…", keywords: "backup download documents", run: () => shell.openSettings() });
-  registerCommand({ id: "print", title: "Print / Save PDF", keywords: "pdf", run: () => shell.print() });
-  registerCommand({ id: "publish", title: "Publish…", keywords: "share publish link current", when: hasDoc, run: () => shell.openPublish(current!.id) });
-  registerCommand({ id: "new-sub", title: "New sub-note", keywords: "child nested create add inside", when: hasDoc, run: () => shell.newDoc(current!.id) });
-  registerCommand({ id: "move", title: "Move document…", keywords: "nest parent folder tree hierarchy organize", when: hasDoc, run: () => shell.openMoveDialog(current!.id) });
-  registerCommand({ id: "rename", title: "Rename document", keywords: "title current", when: hasDoc, run: () => (titleEl.focus(), titleEl.select()) });
-  registerCommand({ id: "delete", title: "Move to trash", keywords: "delete remove current", when: hasDoc, run: () => shell.deleteDoc(current!.id) });
-  registerCommand({ id: "empty-trash", title: "Empty trash…", keywords: "delete forever permanently purge", when: () => trashedDocs().length > 0, run: () => void shell.emptyTrash() });
-  registerCommand({ id: "settings", title: "Settings", keywords: "preferences sync device link font theme", run: () => shell.openSettings() });
-  /** Unified "Link a device…" dialog (defaults to Scan or paste from the palette and first-run hint). */
-  const openJoinLink = () => void loadSettings().then((m) => m.openLinkDialog(shell, { tab: "join" }), onLoadError);
-  registerCommand({ id: "link-device", title: "Link a device…", keywords: "pair sync scan qr code paste show this device link phone", run: openJoinLink });
 
   /* ---------- catalog changes (local + remote) ---------- */
   vault.onCatalogChange(() => {
@@ -1050,7 +1086,7 @@ async function boot(
       if ((key === "k" && e.shiftKey) || (key === "p" && !e.shiftKey) || (key === "k" && !inEditor)) {
         e.preventDefault();
         e.stopPropagation();
-        palette.open();
+        openPalette();
       } else if (e.key === "\\" || e.code === "Backslash") {
         e.preventDefault();
         toggleSidebar();
@@ -1081,6 +1117,7 @@ async function boot(
   if (remembered && remembered.deletedAt === null) await openDoc(remembered.id);
   else if (docs.length) await openDoc(docs[0].id);
   else if (firstRun) {
+    const { WELCOME_MD, WELCOME_TITLE } = await import("./welcome");
     const id = await vault.createDoc({ title: WELCOME_TITLE, markdown: WELCOME_MD });
     await db.setMeta({ welcomeDocId: id });
     if (!refs.has(id)) vault.closeDoc(id);
@@ -1091,7 +1128,9 @@ async function boot(
   // Catalog changes that arrived from sync while booting are handled now.
   booted = true;
   if (!current && vault.listDocs().length) openFallback();
-  installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openJoinLink });
+  void import("./ui/link-hint")
+    .then(({ installLinkHint }) => installLinkHint({ el: $("fp-link-hint"), db, vault, sync: syncStatus, open: openJoinLink }))
+    .catch((err) => console.warn("[foxpad] couldn't load link hint", err));
 }
 
 start().catch((err) => {

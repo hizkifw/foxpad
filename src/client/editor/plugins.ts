@@ -33,7 +33,6 @@ import type * as Y from "yjs";
 import { redo, undo, ySyncPlugin, yUndoPlugin } from "y-prosemirror";
 import { autoPunctuationPlugins } from "./auto-punctuation";
 import { cleanLanguage } from "./schema";
-import { vim, type VimOptions } from "./vim/index";
 
 /** Fired (bubbling, on view.dom) when the user asks to edit a link (Mod-k). detail: { view } */
 export const LINK_REQUEST_EVENT = "fp:link-request";
@@ -726,18 +725,13 @@ export function nodeViewsPlugin(): Plugin {
 export function buildPlugins(
   schema: Schema,
   fragment: Y.XmlFragment | null,
-  vimOptions?: VimOptions,
+  vimPlugin?: Plugin | null,
   autoPunctuation = false,
 ): Plugin[] {
   const plugins: Plugin[] = [];
   if (fragment) plugins.push(ySyncPlugin(fragment), yUndoPlugin());
+  if (vimPlugin) plugins.push(vimPlugin);
   plugins.push(
-    vim({
-      enabled: false,
-      undo: undoCmd,
-      redo: redoCmd,
-      ...vimOptions,
-    }),
     buildInputRules(schema),
     ...autoPunctuationPlugins(autoPunctuation),
     ...buildKeymaps(schema),

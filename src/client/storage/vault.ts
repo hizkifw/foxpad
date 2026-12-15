@@ -74,7 +74,7 @@ export interface DocMeta {
 
 export interface VaultOptions {
   /** Fills a fresh doc from markdown (e.g. markdownIntoYDoc from io/markdown-io). Required for createDoc({markdown}). */
-  initDocFromMarkdown?: (ydoc: Y.Doc, markdown: string) => void;
+  initDocFromMarkdown?: (ydoc: Y.Doc, markdown: string) => void | Promise<void>;
   /** Debounce for compacted state writes (default 500ms). */
   saveDelayMs?: number;
   /** Minimum interval between catalog updatedAt bumps per doc (default 5000ms). */
@@ -324,7 +324,7 @@ export class Vault {
     });
     if (init.markdown !== undefined && init.markdown !== "") {
       const ydoc = await this.openDoc(id);
-      this.opts.initDocFromMarkdown!(ydoc, init.markdown);
+      await this.opts.initDocFromMarkdown!(ydoc, init.markdown);
     }
     return id;
   }
