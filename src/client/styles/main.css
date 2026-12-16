@@ -141,9 +141,13 @@ kbd {
   background: var(--fp-bg);
   border-bottom: 1px solid var(--fp-border);
 }
-.fp-toolbar-mount { flex: 1 1 auto; min-width: 0; }
+.fp-toolbar-mount { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.fp-toolbar-mount::-webkit-scrollbar { display: none; }
 .fp-toolbar-mount .fp-toolbar {
-  justify-content: center;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  width: max-content;
+  margin-inline: auto;
   padding: 0;
   border-bottom: none;
   background: transparent;
@@ -924,9 +928,6 @@ body.fp-drop-active .fp-drop-hint { display: flex; }
     transition: transform 0.22s ease, visibility 0s linear 0s;
   }
   .fp-topbar { padding-left: 8px; padding-right: 8px; gap: 2px; }
-  .fp-toolbar-mount { overflow-x: auto; scrollbar-width: none; }
-  .fp-toolbar-mount::-webkit-scrollbar { display: none; }
-  .fp-toolbar-mount .fp-toolbar { flex-wrap: nowrap; justify-content: flex-start; width: max-content; }
   .fp-share-btn { padding: 0 8px; }
   .fp-share-label {
     position: absolute;
