@@ -37,6 +37,8 @@ export interface VimPluginState {
   readonly pending: string;
   /** Unnamed register containing the last yanked or deleted content. */
   readonly register: VimRegister | null;
+  /** Named and special marks mapped to document positions (`a`-`z`, `A`-`Z`, `'`, `<`, `>`, `.`, `^`). */
+  readonly marks: Readonly<Record<string, number>>;
   /** Active `/` or `?` command-line prompt; null when not typing a search. */
   readonly search: VimSearchState | null;
   /** One-off command-line message from the last search (e.g. "Pattern not found: foo"). */
@@ -101,7 +103,8 @@ export interface LineRange {
 export type MotionSpec =
   | { readonly kind: "simple"; readonly key: string }
   | { readonly kind: "g"; readonly key: string }
-  | { readonly kind: "find"; readonly findKind: FindKind; readonly char: string };
+  | { readonly kind: "find"; readonly findKind: FindKind; readonly char: string }
+  | { readonly kind: "mark"; readonly mark: string; readonly linewise: boolean };
 
 export interface MotionResult {
   /** Target position after the motion. */
@@ -165,6 +168,7 @@ export interface VimInternalState extends VimPluginState {
   readonly operatorCount: number | null;
   readonly prefix: "g" | null;
   readonly awaitingChar: FindKind | "r" | null;
+  readonly awaitingMark: "m" | "`" | "'" | null;
   readonly goalColumn: number | null;
   readonly lastFind: LastFind | null;
   readonly lastSearch: LastSearch | null;

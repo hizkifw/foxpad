@@ -510,6 +510,180 @@ describe("prosemirror-vim standalone plugin", () => {
     cleanup();
   });
 
+  test("marks: m{a-zA-Z}, backtick exact jump, apostrophe linewise jump, and invalid names", () => {
+    const { view, cleanup } = setupStandalone(["  alpha beta", "  second line", "  third here"]);
+    const cursorChar = () => view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent;
+    const state = () => getVimState(view.state);
+
+    // `gg` lands on 'a', `w` moves to 'b' of "beta"; set lowercase mark.
+    keys(view, "ggw");
+    expect(cursorChar()).toBe("b");
+    press(view, "m");
+    expect(state()?.pending).toBe("m");
+    press(view, "a");
+    expect(state()?.pending).toBe("");
+    expect(typeof state()?.marks.a).toBe("number");
+
+    // Move to line 2, then jump back exactly to 'b' with `` `a``.
+    keys(view, "j0");
+    press(view, "`");
+    expect(state()?.pending).toBe("`");
+    press(view, "a");
+    expect(cursorChar()).toBe("b");
+    expect(view.state.selection.head).toBe(state()?.marks.a);
+
+    // Move to line 3, then `'a` jumps to the first non-blank of the marked line.
+    keys(view, "jj0");
+    keys(view, "'a");
+    expect(cursorChar()).toBe("a");
+
+    // Uppercase marks are independent marks.
+    keys(view, "G$");
+    keys(view, "mB");
+    keys(view, "gg0");
+    keys(view, "`B");
+    expect(cursorChar()).toBe("e");
+
+    // Invalid mark names are ignored and clear the pending state.
+    press(view, "m");
+    press(view, "1");
+    expect(state()?.pending).toBe("");
+    expect(state()?.marks["1"]).toBeUndefined();
+
+    // Missing marks do not move the cursor.
+    const before = view.state.selection.head;
+    keys(view, "`z");
+    expect(view.state.selection.head).toBe(before);
+
+    cleanup();
+  });
+
+  test("marks as operator and Visual motions", () => {
+    const { view, textLines, cleanup } = setupStandalone(["abcdef", "ghijkl"]);
+
+    // Mark at 'a' (pos 1), move to 'd', then `d`a` deletes [mark, cursor) charwise.
+    keys(view, "ma");
+    keys(view, "3l");
+    keys(view, "d`a");
+    expect(textLines()[0]).toBe("def");
+
+    // Linewise operator with `'a`: mark line 1, move to line 2, delete both lines.
+    const second = setupStandalone(["one", "two", "three"]);
+    keys(second.view, "ggma");
+    keys(second.view, "j");
+    keys(second.view, "d'a");
+    expect(second.textLines()).toEqual(["three"]);
+    second.cleanup();
+
+    // Visual mode extends the selection to a mark.
+    const third = setupStandalone(["abcdef", "ghijkl"]);
+    keys(third.view, "ma");
+    keys(third.view, "jv`a");
+    expect(getVimState(third.view.state)?.mode).toBe("visual");
+    expect(third.view.state.selection.from).toBe(1);
+    third.cleanup();
+
+    cleanup();
+  });
+
+  test("marks stay anchored across edits and external transactions", () => {
+    const { view, cleanup } = setupStandalone(["alpha beta", "gamma"]);
+    const cursorChar = () => view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent;
+
+    // Mark 'b' of "beta".
+    keys(view, "w");
+    expect(cursorChar()).toBe("b");
+    keys(view, "mb");
+
+    // Insert before the mark: the mark shifts with the original character.
+    keys(view, "gg0iX");
+    press(view, "Escape");
+    expect(view.state.doc.firstChild?.textContent).toBe("Xalpha beta");
+    keys(view, "gg0`b");
+    expect(cursorChar()).toBe("b");
+
+    // Delete before the mark: the mark shifts back left.
+    keys(view, "gg0x");
+    expect(view.state.doc.firstChild?.textContent).toBe("alpha beta");
+    keys(view, "gg0`b");
+    expect(cursorChar()).toBe("b");
+
+    // External ProseMirror transaction (e.g. collaborative peer edit) remaps marks too.
+    view.dispatch(view.state.tr.insertText("Z", 1));
+    keys(view, "gg0`b");
+    expect(cursorChar()).toBe("b");
+    expect(getVimState(view.state)?.marks.b).toBeGreaterThan(1);
+
+    cleanup();
+  });
+
+  test("previous-jump mark ('' / `` `` ``) and last-change mark (`.`)", () => {
+    const { view, cleanup } = setupStandalone(["  alpha beta", "  gamma"]);
+    const cursorChar = () => view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent;
+
+    // Start at pos 1 (space on line 1); `G` jumps to line 2 and records the previous position.
+    expect(view.state.selection.head).toBe(1);
+    press(view, "G");
+    expect(cursorChar()).toBe("g");
+
+    // Backtick-backtick restores the exact previous column (pos 1, a space).
+    keys(view, "``");
+    expect(view.state.selection.head).toBe(1);
+
+    // `''` is the linewise variant: jump to the first non-blank of the previous line.
+    press(view, "G");
+    keys(view, "''");
+    expect(cursorChar()).toBe("a");
+
+    // Search updates the previous-jump mark too.
+    press(view, "gg");
+    press(view, "/");
+    keys(view, "gamma");
+    press(view, "Enter");
+    expect(cursorChar()).toBe("g");
+    keys(view, "``");
+    expect(cursorChar()).toBe("a");
+
+    // `.` tracks the start of the last change.
+    const second = setupStandalone(["abcdef"]);
+    keys(second.view, "x");
+    expect(second.view.state.doc.firstChild?.textContent).toBe("bcdef");
+    keys(second.view, "$");
+    keys(second.view, "`.");
+    expect(second.view.state.selection.head).toBe(1);
+    second.cleanup();
+
+    cleanup();
+  });
+
+  test("visual selection marks (< and >) and last-insert mark (^)", () => {
+    const { view, cleanup } = setupStandalone(["  alpha beta", "  gamma delta"]);
+    const cursorChar = () => view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent;
+
+    // Select "al" on line 1 starting at 'a', then leave Visual mode.
+    keys(view, "ggvl");
+    press(view, "Escape");
+    const marks = getVimState(view.state)?.marks;
+    expect(marks?.["<"]).toBe(3);
+    expect(marks?.[">"]).toBe(4);
+
+    // Move away and jump back to the selection start/end positions.
+    press(view, "G");
+    keys(view, "`<");
+    expect(cursorChar()).toBe("a");
+    keys(view, "`>");
+    expect(cursorChar()).toBe("l");
+
+    // `^` records where Insert mode was left.
+    keys(view, "gg0iXY");
+    press(view, "Escape");
+    expect(typeof getVimState(view.state)?.marks["^"]).toBe("number");
+    keys(view, "`^");
+    expect(view.state.selection.head).toBe(getVimState(view.state)?.marks["^"]);
+
+    cleanup();
+  });
+
   test("undo (u), redo (Ctrl-r), and dot repeat (.)", () => {
     const { view, textLines, cleanup } = setupStandalone(["one two three", "four five"]);
 

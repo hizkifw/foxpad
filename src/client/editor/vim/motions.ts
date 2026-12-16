@@ -677,6 +677,8 @@ export interface ResolveMotionOptions {
   forChange?: boolean;
   /** Whether a numeric count was explicitly provided by the user (matters for `G` vs `5G`, `gg` vs `5gg`). */
   hasExplicitCount?: boolean;
+  /** Current mark positions keyed by mark name. */
+  marks?: Readonly<Record<string, number>>;
 }
 
 export function resolveMotion(
@@ -696,6 +698,18 @@ export function resolveMotion(
 
   if (spec.kind === "find") {
     return findCharOnLine(doc, curPos, spec.findKind, spec.char, count);
+  }
+
+  if (spec.kind === "mark") {
+    const raw = opts.marks?.[spec.mark];
+    if (raw === undefined) return null;
+    const safe = Math.max(0, Math.min(doc.content.size, raw));
+    if (spec.linewise) {
+      const targetLine = getLineAt(doc, safe);
+      if (!targetLine) return null;
+      return { pos: firstNonBlankPos(doc, targetLine), inclusive: false, linewise: true };
+    }
+    return { pos: clampToNormalPos(doc, safe), inclusive: false, linewise: false };
   }
 
   if (spec.kind === "g") {

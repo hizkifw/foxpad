@@ -2,9 +2,9 @@
  * Standalone ProseMirror Vim plugin (`vim(options)`).
  *
  * Implements core Vim modal editing (Normal, Insert, Visual, Visual-Line),
- * counts, motions, operators (`d`, `c`, `y`), rich-text registers (`p`, `P`),
- * direct edits (`x`, `X`, `s`, `S`, `r`, `o`, `O`, `J`, `~`), undo/redo hooks,
- * dot-repeat (`.`), and block-cursor / visual-line decorations.
+ * counts, motions, marks (`m`, `` ` ``, `'`), operators (`d`, `c`, `y`),
+ * rich-text registers (`p`, `P`), direct edits (`x`, `X`, `s`, `S`, `r`, `o`, `O`, `J`, `~`),
+ * undo/redo hooks, dot-repeat (`.`), and block-cursor / visual-line decorations.
  */
 import { Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
@@ -59,13 +59,16 @@ type VimMetaPatch = Partial<VimInternalState> & {
   readonly __vimInternal?: true;
 };
 
-function formatPending(st: Pick<VimInternalState, "operator" | "operatorCount" | "countStr" | "prefix" | "awaitingChar">): string {
+function formatPending(
+  st: Pick<VimInternalState, "operator" | "operatorCount" | "countStr" | "prefix" | "awaitingChar" | "awaitingMark">,
+): string {
   let out = "";
   if (st.operatorCount !== null) out += String(st.operatorCount);
   if (st.operator) out += st.operator;
   if (st.countStr) out += st.countStr;
   if (st.prefix) out += st.prefix;
   if (st.awaitingChar) out += st.awaitingChar;
+  if (st.awaitingMark) out += st.awaitingMark;
   return out;
 }
 
@@ -81,6 +84,7 @@ function clearPendingFields(): Partial<VimInternalState> {
     operatorCount: null,
     prefix: null,
     awaitingChar: null,
+    awaitingMark: null,
     search: null,
   };
 }
@@ -93,11 +97,13 @@ function initialState(options: VimOptions): VimInternalState {
     mode,
     pending: "",
     register: null,
+    marks: {},
     countStr: "",
     operator: null,
     operatorCount: null,
     prefix: null,
     awaitingChar: null,
+    awaitingMark: null,
     goalColumn: null,
     lastFind: null,
     search: null,
@@ -115,9 +121,59 @@ function toPublicState(st: VimInternalState): VimPluginState {
     mode: st.mode,
     pending: st.pending,
     register: st.register,
+    marks: st.marks,
     search: st.search,
     searchMessage: st.searchMessage,
   };
+}
+
+/** Map all stored mark positions through `mapping` and clamp them to valid Normal-mode positions. */
+function mapMarks(
+  marks: Readonly<Record<string, number>>,
+  mapping: Transaction["mapping"],
+  doc: EditorState["doc"],
+): Readonly<Record<string, number>> {
+  let changed = false;
+  const next: Record<string, number> = {};
+  for (const [name, pos] of Object.entries(marks)) {
+    // Bias marks to the right of insertions at the same offset so they stay attached to their character.
+    const mapped = clampToNormalPos(doc, mapping.map(pos, 1));
+    next[name] = mapped;
+    if (mapped !== pos) changed = true;
+  }
+  return changed ? next : marks;
+}
+
+/** Positions of the `<` and `>` marks for the active Visual selection. */
+function visualMarksFor(
+  doc: EditorState["doc"],
+  mode: VimMode,
+  anchor: number,
+  head: number,
+): { "<": number; ">": number } {
+  const a = clampToNormalPos(doc, anchor);
+  const h = clampToNormalPos(doc, head);
+  if (mode === "visual-line") {
+    const lines = getAllLines(doc);
+    const aLine = lines[getLineIndexAt(lines, a)];
+    const hLine = lines[getLineIndexAt(lines, h)];
+    if (aLine && hLine) {
+      const startLine = a >= h ? hLine : aLine;
+      const endLine = a >= h ? aLine : hLine;
+      return { "<": startLine.from, ">": endLine.to };
+    }
+  }
+  return { "<": Math.min(a, h), ">": Math.max(a, h) };
+}
+
+/** Whether a successful motion lands like a Vim jump and should update the `''` / `` `` `` mark. */
+function isJumpMotion(spec: MotionSpec): boolean {
+  if (spec.kind === "mark") return true;
+  if (spec.kind === "g") return spec.key === "g";
+  if (spec.kind === "simple") {
+    return spec.key === "G" || spec.key === "%" || spec.key === "{" || spec.key === "}";
+  }
+  return false;
 }
 
 function effectiveCount(st: VimInternalState): number {
@@ -361,6 +417,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
         goalColumn: null,
         visualAnchor: null,
         visualHead: null,
+        marks: { "^": clampToNormalPos(doc, pos) },
         lastChange,
       });
       return;
@@ -370,6 +427,8 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
 
     if (st.mode === "visual" || st.mode === "visual-line") {
       const land = clampToNormalPos(doc, st.visualHead ?? view.state.selection.head);
+      const anchor = st.visualAnchor ?? view.state.selection.anchor;
+      const marks = visualMarksFor(doc, st.mode, anchor, st.visualHead ?? view.state.selection.head);
       tr.setSelection(TextSelection.near(doc.resolve(land))).scrollIntoView();
       dispatchPatch(view, tr, {
         mode: "normal",
@@ -377,6 +436,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
         goalColumn: null,
         visualAnchor: null,
         visualHead: null,
+        marks,
       });
       return;
     }
@@ -408,12 +468,30 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     }
     const nextMode: VimMode = outcome.enterInsert ? "insert" : "normal";
     activeRecording = outcome.enterInsert ? (opts.recording ?? null) : null;
+    let markPatch: Readonly<Record<string, number>> | undefined;
+    if (
+      (st.mode === "visual" || st.mode === "visual-line") &&
+      st.visualAnchor !== null &&
+      st.visualHead !== null
+    ) {
+      const oldMarks = visualMarksFor(view.state.doc, st.mode, st.visualAnchor, st.visualHead);
+      if (tr && tr.docChanged) {
+        const newDoc = tr.doc;
+        markPatch = {
+          "<": clampToNormalPos(newDoc, Math.min(tr.mapping.map(oldMarks["<"], -1), newDoc.content.size)),
+          ">": clampToNormalPos(newDoc, Math.min(tr.mapping.map(oldMarks[">"], -1), newDoc.content.size)),
+        };
+      } else {
+        markPatch = oldMarks;
+      }
+    }
     const patch: Partial<VimInternalState> = {
       mode: nextMode,
       ...clearPendingFields(),
       goalColumn: null,
       visualAnchor: null,
       visualHead: null,
+      ...(markPatch ? { marks: markPatch } : {}),
       ...(outcome.register ? { register: outcome.register } : {}),
       ...(opts.lastChange !== undefined
         ? { lastChange: opts.lastChange }
@@ -440,6 +518,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       forOperator: true,
       forChange: op === "c",
       hasExplicitCount: explicitCount,
+      marks: st.marks,
     });
     if (!result) {
       dispatchPatch(view, null, { ...clearPendingFields() });
@@ -744,6 +823,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       forOperator: false,
       forChange: false,
       hasExplicitCount: explicitCount,
+      marks: st.marks,
     });
 
     if (!result) {
@@ -753,6 +833,9 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
 
     const targetPos = clampToNormalPos(doc, result.pos);
     const nextGoal = result.goalColumn !== undefined ? result.goalColumn : null;
+    const jumpMarks = isJumpMotion(spec)
+      ? { marks: { "'": clampToNormalPos(doc, basePos) } }
+      : {};
 
     if (st.mode === "visual" || st.mode === "visual-line") {
       const anchor = st.visualAnchor ?? clampToNormalPos(doc, view.state.selection.anchor);
@@ -763,6 +846,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
         goalColumn: nextGoal,
         visualAnchor: anchor,
         visualHead: targetPos,
+        ...jumpMarks,
       });
       return true;
     }
@@ -771,6 +855,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     dispatchPatch(view, tr, {
       ...clearPendingFields(),
       goalColumn: nextGoal,
+      ...jumpMarks,
     });
     return true;
   }
@@ -812,9 +897,14 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       return true;
     }
 
+    const jumpFrom = clampToNormalPos(
+      doc,
+      visual && st.visualHead !== null ? st.visualHead : view.state.selection.head,
+    );
     const patch: Partial<VimInternalState> = {
       ...clearPendingFields(),
       goalColumn: null,
+      marks: { "'": jumpFrom },
       ...(opts.saveLast ? { lastSearch: search } : {}),
     };
 
@@ -1159,6 +1249,35 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       return applyMotion(view, latest, spec, count, hasExplicitCount(st));
     }
 
+    // Awaiting a mark name for `m`, `` ` ``, or `'`.
+    if (st.awaitingMark) {
+      event.preventDefault();
+      if (key.length !== 1) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      const awaiting = st.awaitingMark;
+      if (awaiting === "m") {
+        if (/^[a-zA-Z]$/.test(key)) {
+          const doc = view.state.doc;
+          const visual = st.mode === "visual" || st.mode === "visual-line";
+          const raw = visual && st.visualHead !== null ? st.visualHead : view.state.selection.head;
+          const pos = clampToNormalPos(doc, raw);
+          dispatchPatch(view, null, { ...clearPendingFields(), marks: { [key]: pos } });
+        } else {
+          dispatchPatch(view, null, { ...clearPendingFields() });
+        }
+        return true;
+      }
+      return applyMotion(
+        view,
+        st,
+        { kind: "mark", mark: key === "`" ? "'" : key, linewise: awaiting === "'" },
+        effectiveCount(st),
+        hasExplicitCount(st),
+      );
+    }
+
     // Prefix `g` commands (`gg`, `ge`, `gE`, `gj`, `gk`, `g*`, `g#`).
     if (st.prefix === "g") {
       event.preventDefault();
@@ -1300,6 +1419,18 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       );
     }
 
+    // Set a mark (`m{a-zA-Z}`) or start a mark jump (`` ` `` / `'`), shared with Visual and Operator-pending modes.
+    if (key === "m" && !st.operator) {
+      event.preventDefault();
+      dispatchPatch(view, null, { ...clearPendingFields(), awaitingMark: "m" });
+      return true;
+    }
+    if (key === "`" || key === "'") {
+      event.preventDefault();
+      dispatchPatch(view, null, { awaitingMark: key });
+      return true;
+    }
+
     // Visual & Visual-Line specific keys.
     if (st.mode === "visual" || st.mode === "visual-line") {
       event.preventDefault();
@@ -1427,13 +1558,27 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
         return initialState(options);
       },
 
-      apply(tr, value, _oldState, newState): VimInternalState {
+      apply(tr, value, oldState, newState): VimInternalState {
         const meta = tr.getMeta(vimPluginKey) as VimMetaPatch | undefined;
         let next = value;
 
+        // Keep marks anchored across edits (including collaborative remote mutations and undo/redo).
+        if (tr.docChanged) {
+          let marks = mapMarks(next.marks, tr.mapping, newState.doc);
+          if (meta?.__vimInternal) {
+            const dotPos = clampToNormalPos(newState.doc, tr.mapping.map(oldState.selection.head, -1));
+            marks = { ...marks, ".": dotPos };
+          }
+          if (marks !== next.marks) next = { ...next, marks };
+        }
+
         if (meta) {
-          const { __vimInternal: _, ...rest } = meta;
-          next = withPending({ ...next, ...rest });
+          const { __vimInternal: _, marks: metaMarks, ...rest } = meta;
+          next = withPending({
+            ...next,
+            ...rest,
+            ...(metaMarks ? { marks: { ...next.marks, ...metaMarks } } : {}),
+          });
           return next;
         }
 
@@ -1544,6 +1689,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
               prev.enabled !== cur.enabled ||
               prev.mode !== cur.mode ||
               prev.pending !== cur.pending ||
+              prev.marks !== cur.marks ||
               searchChanged)
           ) {
             options.onStateChange(toPublicState(cur), view);
