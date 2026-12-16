@@ -141,7 +141,15 @@ kbd {
   background: var(--fp-bg);
   border-bottom: 1px solid var(--fp-border);
 }
-.fp-toolbar-mount { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.fp-toolbar-mount {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  /* Fade clipped toolbar content into the top-bar background at both edges in every theme. */
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
 .fp-toolbar-mount::-webkit-scrollbar { display: none; }
 .fp-toolbar-mount .fp-toolbar {
   flex-wrap: nowrap;

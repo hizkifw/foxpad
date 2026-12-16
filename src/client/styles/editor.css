@@ -239,20 +239,11 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
 }
 /*
  * The app shell makes the toolbar mount a horizontal scroller whenever the buttons don't fit (not just
- * on narrow screens). Pure-CSS scroll shadows (the "local" bg-coloured covers scroll with the content
- * and hide the "scroll" shadows at either end) hint that more buttons are off-screen; trailing padding
- * keeps the last button clear of the sync status.
+ * on narrow screens), with edge masks fading content into the top-bar background. Side padding keeps the
+ * first/last button clear of those fade bands.
  * Selectors are doubled-up for specificity because main.css (loaded later) styles the same elements.
  */
-.fp-topbar .fp-toolbar-mount {
-  background:
-    linear-gradient(to right, var(--fp-bg) 14px, transparent) left center / 32px 100% no-repeat local,
-    linear-gradient(to left, var(--fp-bg) 14px, transparent) right center / 32px 100% no-repeat local,
-    linear-gradient(to right, color-mix(in srgb, var(--fp-fg) 16%, transparent), transparent) left center / 12px 100% no-repeat scroll,
-    linear-gradient(to left, color-mix(in srgb, var(--fp-fg) 16%, transparent), transparent) right center / 12px 100% no-repeat scroll;
-  background-color: var(--fp-bg);
-}
-.fp-topbar .fp-toolbar-mount > .fp-toolbar { padding-inline-end: 14px; }
+.fp-topbar .fp-toolbar-mount > .fp-toolbar { padding-inline: 24px; }
 .fp-tb-group { display: inline-flex; align-items: center; gap: 1px; }
 .fp-tb-sep { width: 1px; height: 20px; margin: 0 4px; background: var(--fp-border); }
 .fp-tb-btn {
