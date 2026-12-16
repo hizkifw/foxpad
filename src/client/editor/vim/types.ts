@@ -176,6 +176,9 @@ export interface VimInternalState extends VimPluginState {
   readonly awaitingRegister: boolean;
   readonly selectedRegister: string | null;
   readonly registers: Readonly<Record<string, VimRegister>>;
+  readonly jumpList: readonly number[];
+  readonly jumpIndex: number;
+  readonly lastVisualMode: "visual" | "visual-line" | null;
   readonly goalColumn: number | null;
   readonly lastFind: LastFind | null;
   readonly lastSearch: LastSearch | null;

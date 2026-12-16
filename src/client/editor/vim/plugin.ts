@@ -54,6 +54,7 @@ import type {
 } from "./types";
 
 const MAX_COUNT = 10_000;
+const MAX_JUMP_LIST = 200;
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Dead", "Process", "AltGraph"]);
 const TEXT_OBJECT_KEYS = new Set(["w", "W", '"', "'", "`", "(", ")", "b", "[", "]", "{", "}", "B", "<", ">", "p"]);
 
@@ -123,6 +124,9 @@ function initialState(options: VimOptions): VimInternalState {
     registers: {},
     awaitingRegister: false,
     selectedRegister: null,
+    jumpList: [],
+    jumpIndex: -1,
+    lastVisualMode: null,
     countStr: "",
     operator: null,
     operatorCount: null,
@@ -168,6 +172,45 @@ function mapMarks(
     if (mapped !== pos) changed = true;
   }
   return changed ? next : marks;
+}
+
+/** Map jump-list entries through a document transaction. */
+function mapJumpList(
+  list: readonly number[],
+  mapping: Transaction["mapping"],
+  doc: EditorState["doc"],
+): readonly number[] {
+  let changed = false;
+  const next = list.map((pos) => {
+    const mapped = clampToNormalPos(doc, mapping.map(pos, 1));
+    if (mapped !== pos) changed = true;
+    return mapped;
+  });
+  return changed ? next : list;
+}
+
+/** Build a state patch recording a jump from `fromPos` to `toPos` (also updates `` '' ``). */
+function makeJumpPatch(
+  st: Pick<VimInternalState, "jumpList" | "jumpIndex">,
+  fromPos: number,
+  toPos: number,
+): Partial<VimInternalState> {
+  let list = [...(st.jumpList ?? [])];
+  const idx = st.jumpIndex ?? -1;
+  if (idx >= 0 && idx < list.length) {
+    list = list.slice(0, idx + 1);
+    if (list[list.length - 1] !== fromPos) list.push(fromPos);
+  } else {
+    list = [fromPos];
+  }
+  if (list[list.length - 1] !== toPos) list.push(toPos);
+  let jumpIndex = list.length - 1;
+  if (list.length > MAX_JUMP_LIST) {
+    const drop = list.length - MAX_JUMP_LIST;
+    list = list.slice(drop);
+    jumpIndex -= drop;
+  }
+  return { jumpList: list, jumpIndex, marks: { "'": fromPos } };
 }
 
 /** Positions of the `<` and `>` marks for the active Visual selection. */
@@ -499,6 +542,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       tr.setSelection(TextSelection.near(doc.resolve(land))).scrollIntoView();
       dispatchPatch(view, tr, {
         mode: "normal",
+        lastVisualMode: st.mode,
         ...clearPendingFields(),
         goalColumn: null,
         visualAnchor: null,
@@ -576,6 +620,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     }
     const patch: Partial<VimInternalState> = {
       mode: nextMode,
+      ...(st.mode === "visual" || st.mode === "visual-line" ? { lastVisualMode: st.mode } : {}),
       ...clearPendingFields(),
       goalColumn: null,
       visualAnchor: null,
@@ -990,7 +1035,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     const targetPos = clampToNormalPos(doc, result.pos);
     const nextGoal = result.goalColumn !== undefined ? result.goalColumn : null;
     const jumpMarks = isJumpMotion(spec)
-      ? { marks: { "'": clampToNormalPos(doc, basePos) } }
+      ? makeJumpPatch(st, clampToNormalPos(doc, basePos), targetPos)
       : {};
 
     if (st.mode === "visual" || st.mode === "visual-line") {
@@ -1060,7 +1105,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     const patch: Partial<VimInternalState> = {
       ...clearPendingFields(),
       goalColumn: null,
-      marks: { "'": jumpFrom },
+      ...makeJumpPatch(st, jumpFrom, clampToNormalPos(doc, target)),
       ...(opts.saveLast ? { lastSearch: search } : {}),
     };
 
@@ -1154,6 +1199,57 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     }
     // Swallow other keys while the command-line prompt is open.
     event.preventDefault();
+    return true;
+  }
+
+  function reselectVisual(view: EditorView, st: VimInternalState): boolean {
+    const doc = view.state.doc;
+    const startRaw = st.marks["<"];
+    const endRaw = st.marks[">"];
+    if (startRaw === undefined || endRaw === undefined) {
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+    const mode = st.lastVisualMode ?? "visual";
+    const anchor = clampToNormalPos(doc, startRaw);
+    const head = clampToNormalPos(doc, endRaw);
+    const sel = makeVisualSelection(doc, mode, anchor, head);
+    dispatchPatch(view, view.state.tr.setSelection(sel).scrollIntoView(), {
+      mode,
+      ...clearPendingFields(),
+      goalColumn: null,
+      visualAnchor: anchor,
+      visualHead: head,
+    });
+    return true;
+  }
+
+  function navigateJump(view: EditorView, st: VimInternalState, delta: 1 | -1): boolean {
+    const doc = view.state.doc;
+    const list = st.jumpList ?? [];
+    let idx = st.jumpIndex ?? -1;
+    if (list.length === 0 || idx < 0 || idx >= list.length) {
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+    const current = clampToNormalPos(doc, view.state.selection.head);
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= list.length) {
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+    // Remember where the cursor actually is at the current history entry so Ctrl-i/Ctrl-o can return to it.
+    const nextList = [...list];
+    nextList[idx] = current;
+    const target = clampToNormalPos(doc, nextList[targetIdx]);
+    const tr = view.state.tr.setSelection(TextSelection.near(doc.resolve(target))).scrollIntoView();
+    dispatchPatch(view, tr, {
+      ...clearPendingFields(),
+      goalColumn: null,
+      jumpList: nextList,
+      jumpIndex: targetIdx,
+      marks: { "'": current },
+    });
     return true;
   }
 
@@ -1388,6 +1484,10 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
           hasExplicitCount(st),
         );
       }
+      if ((lower === "o" || lower === "i") && st.mode === "normal") {
+        event.preventDefault();
+        return navigateJump(view, st, lower === "o" ? -1 : 1);
+      }
       // Let all other Ctrl+* shortcuts (Ctrl-b, Ctrl-k, Ctrl-s, Ctrl-p, etc.) pass through.
       return false;
     }
@@ -1485,6 +1585,13 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       event.preventDefault();
       if (key === "g" || key === "e" || key === "E" || key === "j" || key === "k") {
         return applyMotion(view, st, { kind: "g", key }, effectiveCount(st), hasExplicitCount(st));
+      }
+      if (key === "v") {
+        if (st.operator) {
+          dispatchPatch(view, null, { ...clearPendingFields() });
+          return true;
+        }
+        return reselectVisual(view, st);
       }
       if (key === "*" || key === "#") {
         if (st.operator) {
@@ -1777,7 +1884,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
         const meta = tr.getMeta(vimPluginKey) as VimMetaPatch | undefined;
         let next = value;
 
-        // Keep marks anchored across edits (including collaborative remote mutations and undo/redo).
+        // Keep marks and the jump list anchored across edits (including collaborative changes and undo/redo).
         if (tr.docChanged) {
           let marks = mapMarks(next.marks, tr.mapping, newState.doc);
           if (meta?.__vimInternal) {
@@ -1785,6 +1892,8 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
             marks = { ...marks, ".": dotPos };
           }
           if (marks !== next.marks) next = { ...next, marks };
+          const mappedJumps = mapJumpList(next.jumpList ?? [], tr.mapping, newState.doc);
+          if (mappedJumps !== next.jumpList) next = { ...next, jumpList: mappedJumps };
         }
 
         if (meta) {

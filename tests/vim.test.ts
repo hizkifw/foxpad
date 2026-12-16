@@ -858,6 +858,67 @@ describe("prosemirror-vim standalone plugin", () => {
     asyncView.cleanup();
   });
 
+  test("gv reselects the last Visual / Visual-Line selection", () => {
+    const charwise = setupStandalone(["alpha beta", "second line"]);
+    keys(charwise.view, "ve");
+    press(charwise.view, "Escape");
+    expect(getVimState(charwise.view.state)?.mode).toBe("normal");
+    keys(charwise.view, "G$");
+    keys(charwise.view, "gv");
+    expect(getVimState(charwise.view.state)?.mode).toBe("visual");
+    expect(charwise.view.state.selection.from).toBe(1);
+    expect(charwise.view.state.selection.to).toBe(6);
+    charwise.cleanup();
+
+    const linewise = setupStandalone(["alpha", "beta", "gamma"]);
+    keys(linewise.view, "ggVj");
+    press(linewise.view, "Escape");
+    keys(linewise.view, "gg");
+    keys(linewise.view, "gv");
+    expect(getVimState(linewise.view.state)?.mode).toBe("visual-line");
+    expect(linewise.view.state.selection.from).toBe(1);
+    expect(linewise.view.dom.querySelectorAll(".ProseMirror-vim-visual-line-block").length).toBe(2);
+    linewise.cleanup();
+
+    // Without a previous selection, gv is a no-op.
+    const empty = setupStandalone(["only"]);
+    keys(empty.view, "gv");
+    expect(getVimState(empty.view.state)?.mode).toBe("normal");
+    expect(empty.textLines()).toEqual(["only"]);
+    empty.cleanup();
+  });
+
+  test("jump list navigation with Ctrl-o / Ctrl-i", () => {
+    const { view, cleanup } = setupStandalone(["alpha", "beta", "gamma"]);
+    const charAtCursor = () => view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent;
+
+    // `G` is a jump; Ctrl-o returns to the starting position and Ctrl-i returns to the jump target.
+    press(view, "G");
+    expect(charAtCursor()).toBe("g");
+    press(view, "o", { ctrlKey: true });
+    expect(view.state.selection.head).toBe(1);
+    press(view, "i", { ctrlKey: true });
+    expect(charAtCursor()).toBe("g");
+
+    // Non-jump movement between jumps is remembered by the jump list.
+    keys(view, "k");
+    expect(charAtCursor()).toBe("b");
+    press(view, "o", { ctrlKey: true });
+    expect(view.state.selection.head).toBe(1);
+    press(view, "i", { ctrlKey: true });
+    expect(charAtCursor()).toBe("b");
+
+    // Ctrl-o at the oldest entry does not move; Ctrl-i at the newest entry does not move.
+    press(view, "o", { ctrlKey: true });
+    press(view, "o", { ctrlKey: true });
+    expect(view.state.selection.head).toBe(1);
+    press(view, "i", { ctrlKey: true });
+    press(view, "i", { ctrlKey: true });
+    expect(charAtCursor()).toBe("b");
+
+    cleanup();
+  });
+
   test("undo (u), redo (Ctrl-r), and dot repeat (.)", () => {
     const { view, textLines, cleanup } = setupStandalone(["one two three", "four five"]);
 
