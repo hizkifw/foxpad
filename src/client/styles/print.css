@@ -31,6 +31,7 @@
   .fp-palette-backdrop,
   .fp-dialog-backdrop,
   .fp-link-popover,
+  .fp-overlay-thumb,
   .fp-statusbar { display: none !important; }
 
   .fp-app,
@@ -64,7 +65,21 @@
   .fp-editor-content pre { white-space: pre-wrap; word-break: break-word; border-color: #bbbbbb; }
   .fp-editor-content pre[data-language]::after,
   .fp-editor-content .fp-code-lang { display: none !important; }
-  .fp-editor-content .tableWrapper { overflow: visible; }
+  .fp-editor-content .tableWrapper {
+    width: auto;
+    margin: 1em 0;
+    padding: 0 !important;
+    overflow: visible;
+    -webkit-mask-image: none !important;
+    mask-image: none !important;
+  }
+  .fp-editor-content table {
+    width: 100% !important;
+    min-width: 0 !important;
+    table-layout: fixed;
+  }
+  .fp-editor-content td > p,
+  .fp-editor-content th > p { max-width: none !important; }
   .fp-editor-content th { background: #eeeeee !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .fp-editor-content blockquote { color: #333333; border-left-color: #999999; }
 

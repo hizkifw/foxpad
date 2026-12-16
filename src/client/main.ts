@@ -22,6 +22,7 @@ import { ancestorIds } from "./ui/doc-tree";
 import type { PaletteHandle } from "./ui/palette";
 import { DocTextCache, MOD, createToaster, h, isMac, type Shell } from "./ui/shell";
 import { createSidebar } from "./ui/sidebar";
+import { attachOverlayScrollbar } from "./ui/overlay-scrollbar";
 import { createStatusBar } from "./ui/status-bar";
 import { installSyncErrorToast } from "./ui/sync-toast";
 import { createUpdateManager, setVersionReporter } from "./updates";
@@ -571,6 +572,7 @@ async function boot(
   const toggleBtn = $("fp-sidebar-toggle");
   const page = $("fp-page");
   const scroller = $("fp-scroll");
+  attachOverlayScrollbar(scroller, "vertical");
   const titleEl = $<HTMLTextAreaElement>("fp-title");
   const printTitle = $("fp-print-title");
   const editorMount = $("fp-editor");

@@ -33,6 +33,7 @@ import type * as Y from "yjs";
 import { redo, undo, ySyncPlugin, yUndoPlugin } from "y-prosemirror";
 import { autoPunctuationPlugins } from "./auto-punctuation";
 import { cleanLanguage } from "./schema";
+import { FoxpadTableView, tableOverflowPlugin } from "./table-overflow";
 
 /** Fired (bubbling, on view.dom) when the user asks to edit a link (Mod-k). detail: { view } */
 export const LINK_REQUEST_EVENT = "fp:link-request";
@@ -737,8 +738,9 @@ export function buildPlugins(
     ...buildKeymaps(schema),
     dropCursor({ class: "fp-dropcursor" }),
     gapCursor(),
-    columnResizing({ cellMinWidth: 48 }),
+    columnResizing({ cellMinWidth: 48, View: FoxpadTableView }),
     tableEditing(),
+    tableOverflowPlugin(),
     nodeViewsPlugin(),
     trailingParagraphPlugin(schema),
     updateEventPlugin(),

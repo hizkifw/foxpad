@@ -178,11 +178,49 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
 .fp-task-item.fp-checked > .fp-task-content > p { color: var(--fp-muted); text-decoration: line-through; }
 
 /* Tables */
-.fp-editor-content .tableWrapper { overflow-x: auto; margin: 1em 0; }
+/*
+ * Tables are content-sized (not squeezed to the prose column), and break out to the right of the prose
+ * column when they need more room. Editor JS (table-overflow.ts) sets these custom properties from the real
+ * scroll viewport geometry: the wrapper spans the whole viewport, with the prose gutter as left padding so
+ * the table edge starts aligned with the prose edge. When the table is wider than the viewport,
+ * `fp-table-overflow` adds a matching right gutter so scrolling stops with the table's right edge aligned
+ * to the right prose edge, and the scroll edges fade like the toolbar. The percentages are a no-JS fallback
+ * that keeps the table inside the prose column.
+ */
+.fp-editor-content .tableWrapper {
+  --fp-table-viewport: 100%;
+  --fp-table-prose-w: 100%;
+  --fp-table-gutter: 0px;
+  width: var(--fp-table-viewport);
+  margin: 1em 0;
+  margin-left: calc((var(--fp-table-prose-w) - var(--fp-table-viewport)) / 2);
+  padding-left: var(--fp-table-gutter);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+.fp-editor-content .tableWrapper.fp-table-overflow {
+  padding-right: var(--fp-table-gutter);
+  padding-bottom: 10px;
+}
+.fp-editor-content .tableWrapper.fp-table-fade-left {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 24px);
+  mask-image: linear-gradient(to right, transparent, #000 24px);
+}
+.fp-editor-content .tableWrapper.fp-table-fade-right {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+}
+.fp-editor-content .tableWrapper.fp-table-fade-left.fp-table-fade-right {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
 .fp-editor-content table {
   border-collapse: collapse;
-  table-layout: fixed;
-  width: 100%;
+  table-layout: auto;
+  width: max-content;
+  min-width: var(--fp-table-prose-w) !important;
   overflow: hidden;
   margin: 0;
 }
@@ -197,7 +235,10 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
 }
 .fp-editor-content th { font-weight: 600; text-align: left; background: var(--fp-code-bg); }
 .fp-editor-content td > p,
-.fp-editor-content th > p { margin: 0; }
+.fp-editor-content th > p { margin: 0; max-width: 22rem; }
+/* Once the user resizes columns, respect their chosen widths instead of the content-width cap. */
+.fp-editor-content table:has([data-colwidth]) td > p,
+.fp-editor-content table:has([data-colwidth]) th > p { max-width: none; }
 .fp-editor-content .selectedCell::after {
   content: "";
   position: absolute;

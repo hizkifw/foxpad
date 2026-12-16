@@ -442,6 +442,87 @@ async function phase1(): Promise<void> {
     await until(async () => !(await box.isChecked()), "checkbox DOM unchecked", 2000);
   });
 
+  await scenario("wide tables break out and scroll to the right prose edge with edge fades", async () => {
+    await newDoc(p, "Wide table", "");
+    const md = [
+      "| Name | Description | Owner | Status | Priority | Created | Updated | Notes |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| Some project name | This is a fairly long description that should wrap onto multiple lines rather than making the column gigantic | Alice | In progress | High | 2026-01-01 | 2026-12-16 | Extra notes here |",
+    ].join("\n");
+    await p.evaluate((text) => navigator.clipboard.writeText(text), md);
+    await p.keyboard.press(`${MOD}+v`);
+    const ed = editor(p);
+    await until(async () => (await ed.locator("table").count()) === 1, "wide table pasted");
+    const layout = () =>
+      p.evaluate(() => {
+        const wrap = document.querySelector<HTMLElement>("#fp-editor .tableWrapper")!;
+        const table = wrap.querySelector("table")!;
+        const content = document.querySelector<HTMLElement>("#fp-editor .ProseMirror")!;
+        const wr = wrap.getBoundingClientRect();
+        const tr = table.getBoundingClientRect();
+        const cr = content.getBoundingClientRect();
+        return {
+          proseLeft: cr.left,
+          proseRight: cr.right,
+          wrapLeft: wr.left,
+          wrapRight: wr.right,
+          tableLeft: tr.left,
+          tableRight: tr.right,
+          scrollLeft: wrap.scrollLeft,
+          maxScroll: wrap.scrollWidth - wrap.clientWidth,
+          classes: wrap.className,
+        };
+      });
+    await until(async () => (await layout()).classes.includes("fp-table-overflow"), "table marked overflowing");
+    const pageScroll = await p.evaluate(() => {
+      const sc = document.querySelector<HTMLElement>(".fp-scroll")!;
+      const wrap = document.querySelector<HTMLElement>("#fp-editor .tableWrapper")!;
+      return {
+        overflowX: getComputedStyle(sc).overflowX,
+        scrollbarWidth: getComputedStyle(sc).scrollbarWidth,
+        scrollWidth: sc.scrollWidth,
+        clientWidth: sc.clientWidth,
+        wrapWidth: wrap.getBoundingClientRect().width,
+      };
+    });
+    eq(pageScroll.overflowX, "hidden", "page scroll area cannot scroll horizontally");
+    eq(pageScroll.scrollbarWidth, "none", "native page scrollbar hidden in favor of overlay");
+    assert(pageScroll.scrollWidth <= pageScroll.clientWidth, `no page horizontal overflow (${pageScroll.scrollWidth} <= ${pageScroll.clientWidth})`);
+    assert(Math.abs(pageScroll.wrapWidth - pageScroll.clientWidth) <= 1, "table wrapper matches viewport width");
+    await p.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>("#fp-editor .tableWrapper")!;
+      wrap.scrollLeft = 0;
+    });
+    await until(async () => {
+      const l = await layout();
+      return l.classes.includes("fp-table-fade-right") && !l.classes.includes("fp-table-fade-left");
+    }, "starts aligned left with a right fade");
+    const start = await layout();
+    assert(Math.abs(start.tableLeft - start.proseLeft) <= 1, `table left edge aligned to prose left (${start.tableLeft} vs ${start.proseLeft})`);
+    assert(start.tableRight > start.wrapRight, "table breaks out past the viewport right edge");
+    assert(start.maxScroll > 0, "table has horizontal scroll range");
+
+    await p.evaluate(() => {
+      const wrap = document.querySelector<HTMLElement>("#fp-editor .tableWrapper")!;
+      wrap.scrollLeft = wrap.scrollWidth;
+    });
+    await until(async () => {
+      const l = await layout();
+      return l.classes.includes("fp-table-fade-left") && !l.classes.includes("fp-table-fade-right");
+    }, "scrolled to the end with a left fade");
+    const end = await layout();
+    assert(Math.abs(end.scrollLeft - end.maxScroll) <= 1, "scrolled to the end of the range");
+    assert(Math.abs(end.tableRight - end.proseRight) <= 1, `table right edge aligned to prose right (${end.tableRight} vs ${end.proseRight})`);
+    assert(end.tableLeft < end.wrapLeft, "scrolled table clips past the viewport left edge");
+    await until(async () => (await p.locator(".fp-overlay-thumb-horizontal.is-visible").count()) === 1, "table overlay scrollbar shows on scroll");
+    await shot(p, "02b-wide-table-scrolled");
+    await until(
+      async () => (await p.locator(".fp-overlay-thumb-horizontal.is-visible").count()) === 0,
+      "table overlay scrollbar fades out when idle",
+      4000,
+    );
+  });
+
   await scenario("create docs, rename via title + sidebar, trash + restore, search by content", async () => {
     await newDoc(p, "Zebra notes", "the quick zanzibar fox");
     await newDoc(p, "Yak notes", "nothing here");
