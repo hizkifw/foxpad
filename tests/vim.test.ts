@@ -356,6 +356,160 @@ describe("prosemirror-vim standalone plugin", () => {
     cleanup();
   });
 
+  test("search: /, ?, n, N, wrap, counts, prompt editing/cancel, errors", () => {
+    const { view, textLines, cleanup } = setupStandalone(["alpha beta", "beta gamma beta", "delta"]);
+    const state = () => getVimState(view.state);
+
+    // `/` opens the command-line prompt in the public state; typing stays out of the document.
+    press(view, "/");
+    expect(state()?.search).toEqual({ direction: "forward", query: "" });
+    keys(view, "beta");
+    expect(state()?.search).toEqual({ direction: "forward", query: "beta" });
+    expect(textLines()).toEqual(["alpha beta", "beta gamma beta", "delta"]);
+    press(view, "Backspace");
+    expect(state()?.search?.query).toBe("bet");
+    press(view, "a");
+    press(view, "Enter");
+    expect(state()?.search).toBeNull();
+    expect(state()?.searchMessage).toBeNull();
+    // Matches "beta" in line 1 (pos 7), line 2 (13, 24).
+    expect(view.state.selection.head).toBe(7);
+
+    press(view, "n");
+    expect(view.state.selection.head).toBe(13);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(24);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(7); // wraps to top
+    press(view, "N");
+    expect(view.state.selection.head).toBe(24); // opposite direction wraps to bottom
+    keys(view, "2n");
+    expect(view.state.selection.head).toBe(13);
+
+    // Backward search (`?`) starts before the cursor and wraps.
+    keys(view, "gg");
+    press(view, "?");
+    expect(state()?.search).toEqual({ direction: "backward", query: "" });
+    keys(view, "beta");
+    press(view, "Enter");
+    expect(view.state.selection.head).toBe(24);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(13);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(7);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(24);
+    press(view, "N");
+    expect(view.state.selection.head).toBe(7);
+
+    // Empty pattern on Enter reuses the last search pattern/direction.
+    press(view, "/");
+    press(view, "Enter");
+    expect(view.state.selection.head).toBe(13);
+    expect(state()?.search).toBeNull();
+
+    // Escape cancels the prompt without moving or editing.
+    press(view, "/");
+    keys(view, "nope");
+    press(view, "Escape");
+    expect(state()?.search).toBeNull();
+    expect(view.state.selection.head).toBe(13);
+    expect(textLines()).toEqual(["alpha beta", "beta gamma beta", "delta"]);
+
+    // Ctrl-u clears the prompt; missing patterns and invalid regex report a status-bar message.
+    press(view, "?");
+    keys(view, "delta");
+    press(view, "u", { ctrlKey: true });
+    expect(state()?.search).toEqual({ direction: "backward", query: "" });
+    press(view, "Escape");
+    press(view, "/");
+    keys(view, "missing");
+    press(view, "Enter");
+    expect(state()?.searchMessage).toBe("Pattern not found: missing");
+    expect(view.state.selection.head).toBe(13);
+    press(view, "n");
+    expect(state()?.searchMessage).toBe("Pattern not found: missing");
+    press(view, "/");
+    press(view, "(");
+    press(view, "Enter");
+    expect(state()?.searchMessage).toBe("Invalid pattern: (");
+    // Any following Vim command clears the transient message.
+    press(view, "h");
+    expect(state()?.searchMessage).toBeNull();
+
+    cleanup();
+  });
+
+  test("search: * / # / g* / g# word under cursor, counts, and visual-mode navigation", () => {
+    const { view, cleanup } = setupStandalone(["foo foobar foo", "bar foo bar"]);
+    const state = () => getVimState(view.state);
+
+    // `*` uses whole-word boundaries: skips "foobar" and lands on the next standalone "foo".
+    press(view, "*");
+    expect(view.state.selection.head).toBe(12);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(21); // "foo" on line 2
+    // `#` searches backward from the current word.
+    press(view, "#");
+    expect(view.state.selection.head).toBe(12);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(1);
+    press(view, "N");
+    expect(view.state.selection.head).toBe(12);
+
+    // `g*` without word boundaries also matches inside "foobar" (pos 5).
+    keys(view, "g*");
+    expect(state()?.search).toBeNull();
+    expect(view.state.selection.head).toBe(21);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(1);
+    press(view, "n");
+    expect(view.state.selection.head).toBe(5);
+
+    // Visual-mode search extends the selection to the match and n/N continue extending.
+    keys(view, "ggv");
+    press(view, "/");
+    keys(view, "bar");
+    press(view, "Enter");
+    expect(state()?.mode).toBe("visual");
+    expect(view.state.selection.from).toBe(1);
+    expect(view.state.selection.to).toBe(9);
+    press(view, "n");
+    expect(view.state.selection.to).toBe(18); // next "bar" on line 2
+
+    cleanup();
+  });
+
+  test("search: case-insensitive by default with \\c / \\C overrides", () => {
+    const { view, cleanup } = setupStandalone(["Foo bar", "foo baz", "FOO qux"]);
+
+    // At pos 1 ("Foo"): an unqualified pattern matches all case variants and moves to the next one.
+    press(view, "/");
+    keys(view, "Foo");
+    press(view, "Enter");
+    expect(view.state.selection.head).toBe(10); // "foo" on line 2
+
+    // `\C` forces case-sensitive matching: only "Foo" on line 1 matches, so it wraps back to pos 1.
+    keys(view, "gg");
+    press(view, "/");
+    keys(view, "\\CFoo");
+    press(view, "Enter");
+    expect(view.state.selection.head).toBe(1);
+
+    // `\c` forces case-insensitive matching even with uppercase patterns.
+    press(view, "/");
+    keys(view, "\\cFOO");
+    press(view, "Enter");
+    expect(view.state.selection.head).toBe(10);
+
+    // `*` also searches case-insensitively by default.
+    keys(view, "gg");
+    press(view, "*");
+    expect(view.state.selection.head).toBe(10);
+
+    cleanup();
+  });
+
   test("undo (u), redo (Ctrl-r), and dot repeat (.)", () => {
     const { view, textLines, cleanup } = setupStandalone(["one two three", "four five"]);
 

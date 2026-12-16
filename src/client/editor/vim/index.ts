@@ -5,4 +5,12 @@
  * Import `./vim.css` (or provide your own styles for `.ProseMirror-vim-*` classes) for the block cursor.
  */
 export { getVimState, setVimEnabled, setVimMode, vim, vimPluginKey } from "./plugin";
-export type { VimClipboard, VimMode, VimOptions, VimPluginState, VimRegister } from "./types";
+export type {
+  VimClipboard,
+  VimMode,
+  VimOptions,
+  VimPluginState,
+  VimRegister,
+  VimSearchDirection,
+  VimSearchState,
+} from "./types";

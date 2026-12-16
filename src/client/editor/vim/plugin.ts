@@ -32,17 +32,21 @@ import {
   toggleCaseRange,
   type EditOutcome,
 } from "./operators";
+import { findSearchMatches, pickSearchMatch, wordAtPos } from "./search";
 import type {
   DotAction,
   FindKind,
   InsertEntry,
   InsertRecording,
+  LastSearch,
   MotionSpec,
   OperatorName,
   VimInternalState,
   VimMode,
   VimOptions,
   VimPluginState,
+  VimSearchDirection,
+  VimSearchState,
 } from "./types";
 
 const MAX_COUNT = 10_000;
@@ -77,6 +81,7 @@ function clearPendingFields(): Partial<VimInternalState> {
     operatorCount: null,
     prefix: null,
     awaitingChar: null,
+    search: null,
   };
 }
 
@@ -95,6 +100,9 @@ function initialState(options: VimOptions): VimInternalState {
     awaitingChar: null,
     goalColumn: null,
     lastFind: null,
+    search: null,
+    searchMessage: null,
+    lastSearch: null,
     visualAnchor: null,
     visualHead: null,
     lastChange: null,
@@ -107,6 +115,8 @@ function toPublicState(st: VimInternalState): VimPluginState {
     mode: st.mode,
     pending: st.pending,
     register: st.register,
+    search: st.search,
+    searchMessage: st.searchMessage,
   };
 }
 
@@ -232,6 +242,7 @@ export function setVimEnabled(view: EditorView, enabled: boolean): void {
     enabled,
     mode: enabled ? "normal" : "insert",
     ...clearPendingFields(),
+    searchMessage: null,
     goalColumn: null,
     visualAnchor: null,
     visualHead: null,
@@ -254,6 +265,7 @@ export function setVimMode(view: EditorView, mode: VimMode): void {
       __vimInternal: true,
       mode,
       ...clearPendingFields(),
+      searchMessage: null,
       visualAnchor: head,
       visualHead: head,
     };
@@ -263,6 +275,7 @@ export function setVimMode(view: EditorView, mode: VimMode): void {
       __vimInternal: true,
       mode: "normal",
       ...clearPendingFields(),
+      searchMessage: null,
       visualAnchor: null,
       visualHead: null,
     };
@@ -271,6 +284,7 @@ export function setVimMode(view: EditorView, mode: VimMode): void {
       __vimInternal: true,
       mode: "insert",
       ...clearPendingFields(),
+      searchMessage: null,
       visualAnchor: null,
       visualHead: null,
     };
@@ -300,7 +314,12 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
 
   function dispatchPatch(view: EditorView, tr: Transaction | null, patch: Partial<VimInternalState>): void {
     const tx = tr ?? view.state.tr;
-    const fullPatch: VimMetaPatch = { ...patch, __vimInternal: true };
+    const keepsMessage = Object.prototype.hasOwnProperty.call(patch, "searchMessage");
+    const fullPatch: VimMetaPatch = {
+      ...(keepsMessage ? {} : { searchMessage: null }),
+      ...patch,
+      __vimInternal: true,
+    };
     view.dispatch(tx.setMeta(vimPluginKey, fullPatch));
   }
 
@@ -753,6 +772,142 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     return true;
   }
 
+  function applySearch(
+    view: EditorView,
+    st: VimInternalState,
+    search: LastSearch,
+    count: number,
+    opts: { saveLast?: boolean; fromPos?: number } = {},
+  ): boolean {
+    const doc = view.state.doc;
+    const visual = st.mode === "visual" || st.mode === "visual-line";
+    const rawBase =
+      opts.fromPos ??
+      (visual && st.visualHead !== null ? st.visualHead : view.state.selection.head);
+    const basePos = clampToNormalPos(doc, rawBase);
+
+    const result = findSearchMatches(doc, search.query, { wholeWord: search.wholeWord });
+    if (!result.ok) {
+      dispatchPatch(view, null, {
+        ...clearPendingFields(),
+        searchMessage: `Invalid pattern: ${search.query}`,
+      });
+      return true;
+    }
+    if (result.matches.length === 0) {
+      dispatchPatch(view, null, {
+        ...clearPendingFields(),
+        ...(opts.saveLast ? { lastSearch: search } : {}),
+        searchMessage: `Pattern not found: ${search.query}`,
+      });
+      return true;
+    }
+
+    const target = pickSearchMatch(result.matches, basePos, search.direction, count);
+    if (target === null) {
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+
+    const patch: Partial<VimInternalState> = {
+      ...clearPendingFields(),
+      goalColumn: null,
+      ...(opts.saveLast ? { lastSearch: search } : {}),
+    };
+
+    if (visual) {
+      const anchor = st.visualAnchor ?? clampToNormalPos(doc, view.state.selection.anchor);
+      const sel = makeVisualSelection(doc, st.mode as "visual" | "visual-line", anchor, target);
+      const tr = view.state.tr.setSelection(sel).scrollIntoView();
+      dispatchPatch(view, tr, { ...patch, visualAnchor: anchor, visualHead: target });
+      return true;
+    }
+
+    const tr = view.state.tr.setSelection(TextSelection.near(doc.resolve(target))).scrollIntoView();
+    dispatchPatch(view, tr, patch);
+    return true;
+  }
+
+  function startSearchPrompt(view: EditorView, direction: VimSearchDirection): boolean {
+    dispatchPatch(view, null, {
+      ...clearPendingFields(),
+      goalColumn: null,
+      search: { direction, query: "" },
+    });
+    return true;
+  }
+
+  function searchWordUnderCursor(
+    view: EditorView,
+    st: VimInternalState,
+    direction: VimSearchDirection,
+    wholeWord: boolean,
+    count: number,
+  ): boolean {
+    const doc = view.state.doc;
+    const visual = st.mode === "visual" || st.mode === "visual-line";
+    const raw = visual && st.visualHead !== null ? st.visualHead : view.state.selection.head;
+    const info = wordAtPos(doc, raw);
+    if (!info) {
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+    return applySearch(
+      view,
+      st,
+      { direction, query: info.word, ...(wholeWord ? { wholeWord: true } : {}) },
+      count,
+      { saveLast: true, fromPos: info.start },
+    );
+  }
+
+  function handleSearchPrompt(view: EditorView, st: VimInternalState, event: KeyboardEvent): boolean {
+    const prompt = st.search;
+    if (!prompt) return false;
+    const key = event.key;
+    const isEscape = key === "Escape" || (event.ctrlKey && !event.altKey && !event.metaKey && key === "[");
+    const isCtrlC = event.ctrlKey && !event.altKey && !event.metaKey && key.toLowerCase() === "c";
+    if (isEscape || isCtrlC) {
+      event.preventDefault();
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+    if (key === "Enter") {
+      event.preventDefault();
+      const typed = prompt.query;
+      const query = typed || st.lastSearch?.query || "";
+      if (!query) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      const search: LastSearch = typed
+        ? { direction: prompt.direction, query: typed }
+        : { direction: prompt.direction, query, ...(st.lastSearch?.wholeWord ? { wholeWord: true } : {}) };
+      return applySearch(view, st, search, 1, { saveLast: true });
+    }
+    if (key === "Backspace") {
+      event.preventDefault();
+      const chars = Array.from(prompt.query);
+      chars.pop();
+      dispatchPatch(view, null, { search: { direction: prompt.direction, query: chars.join("") } });
+      return true;
+    }
+    if (event.ctrlKey && !event.altKey && !event.metaKey && key.toLowerCase() === "u") {
+      event.preventDefault();
+      dispatchPatch(view, null, { search: { direction: prompt.direction, query: "" } });
+      return true;
+    }
+    if (event.metaKey || event.altKey || event.ctrlKey) return false;
+    if (key.length === 1) {
+      event.preventDefault();
+      dispatchPatch(view, null, { search: { direction: prompt.direction, query: prompt.query + key } });
+      return true;
+    }
+    // Swallow other keys while the command-line prompt is open.
+    event.preventDefault();
+    return true;
+  }
+
   function handleVisualKey(view: EditorView, st: VimInternalState, key: string): boolean {
     const doc = view.state.doc;
     const anchor = st.visualAnchor ?? clampToNormalPos(doc, view.state.selection.anchor);
@@ -884,6 +1039,11 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       return false;
     }
 
+    // Active `/` or `?` command-line prompt captures all input until Enter / Escape.
+    if (st.search) {
+      return handleSearchPrompt(view, st, event);
+    }
+
     const key = event.key;
     const isEscape = key === "Escape" || (event.ctrlKey && !event.altKey && !event.metaKey && key === "[");
     const isCtrlC = event.ctrlKey && !event.altKey && !event.metaKey && key.toLowerCase() === "c";
@@ -994,14 +1154,33 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       return applyMotion(view, latest, spec, count, hasExplicitCount(st));
     }
 
-    // Prefix `g` commands (`gg`, `ge`, `gE`, `gj`, `gk`).
+    // Prefix `g` commands (`gg`, `ge`, `gE`, `gj`, `gk`, `g*`, `g#`).
     if (st.prefix === "g") {
       event.preventDefault();
       if (key === "g" || key === "e" || key === "E" || key === "j" || key === "k") {
         return applyMotion(view, st, { kind: "g", key }, effectiveCount(st), hasExplicitCount(st));
       }
+      if (key === "*" || key === "#") {
+        if (st.operator) {
+          dispatchPatch(view, null, { ...clearPendingFields() });
+          return true;
+        }
+        return searchWordUnderCursor(
+          view,
+          st,
+          key === "*" ? "forward" : "backward",
+          false,
+          effectiveCount(st),
+        );
+      }
       dispatchPatch(view, null, { ...clearPendingFields() });
       return true;
+    }
+
+    // Start forward (`/`) or backward (`?`) command-line search.
+    if (!event.ctrlKey && (key === "/" || key === "?")) {
+      event.preventDefault();
+      return startSearchPrompt(view, key === "/" ? "forward" : "backward");
     }
 
     // Numeric count accumulation (`1`-`9`, or `0` when already accumulating a count).
@@ -1078,6 +1257,42 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     if (SIMPLE_MOTIONS.has(key)) {
       event.preventDefault();
       return applyMotion(view, st, { kind: "simple", key }, effectiveCount(st), hasExplicitCount(st));
+    }
+
+    // Search repeat (`n`, `N`) and word search (`*`, `#`).
+    if (key === "n" || key === "N") {
+      event.preventDefault();
+      if (st.operator) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      const last = st.lastSearch;
+      if (!last) {
+        dispatchPatch(view, null, { ...clearPendingFields(), searchMessage: "No previous search pattern" });
+        return true;
+      }
+      const direction: VimSearchDirection =
+        key === "n" ? last.direction : last.direction === "forward" ? "backward" : "forward";
+      return applySearch(
+        view,
+        st,
+        { direction, query: last.query, ...(last.wholeWord ? { wholeWord: true } : {}) },
+        effectiveCount(st),
+      );
+    }
+    if (key === "*" || key === "#") {
+      event.preventDefault();
+      if (st.operator) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      return searchWordUnderCursor(
+        view,
+        st,
+        key === "*" ? "forward" : "backward",
+        true,
+        effectiveCount(st),
+      );
     }
 
     // Visual & Visual-Line specific keys.
@@ -1312,7 +1527,18 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
           const cur = vimPluginKey.getState(view.state);
           if (!cur) return;
           if (!cur.enabled || cur.mode !== "insert") activeRecording = null;
-          if (options.onStateChange && (!prev || prev.enabled !== cur.enabled || prev.mode !== cur.mode || prev.pending !== cur.pending)) {
+          const searchChanged =
+            prev?.search?.direction !== cur.search?.direction ||
+            prev?.search?.query !== cur.search?.query ||
+            prev?.searchMessage !== cur.searchMessage;
+          if (
+            options.onStateChange &&
+            (!prev ||
+              prev.enabled !== cur.enabled ||
+              prev.mode !== cur.mode ||
+              prev.pending !== cur.pending ||
+              searchChanged)
+          ) {
             options.onStateChange(toPublicState(cur), view);
           }
           prev = cur;

@@ -601,6 +601,16 @@ async function boot(
     }
     vimIndicator.setVisible(true);
     vimStatusEl.dataset.mode = st.mode;
+    if (st.search) {
+      const prompt = document.createElement("span");
+      prompt.className = "fp-vim-search";
+      prompt.textContent = `${st.search.direction === "forward" ? "/" : "?"}${st.search.query}`;
+      const caret = document.createElement("span");
+      caret.className = "fp-vim-caret";
+      caret.setAttribute("aria-hidden", "true");
+      vimStatusEl.replaceChildren(prompt, caret);
+      return;
+    }
     const dot = document.createElement("span");
     dot.className = "fp-vim-dot";
     dot.setAttribute("aria-hidden", "true");
@@ -612,6 +622,11 @@ async function boot(
       pendingSpan.className = "fp-vim-pending";
       pendingSpan.textContent = st.pending;
       vimStatusEl.replaceChildren(dot, modeSpan, pendingSpan);
+    } else if (st.searchMessage) {
+      const messageSpan = document.createElement("span");
+      messageSpan.className = "fp-vim-message";
+      messageSpan.textContent = st.searchMessage;
+      vimStatusEl.replaceChildren(dot, modeSpan, messageSpan);
     } else {
       vimStatusEl.replaceChildren(dot, modeSpan);
     }

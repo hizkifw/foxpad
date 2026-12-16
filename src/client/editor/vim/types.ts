@@ -19,6 +19,15 @@ export interface VimRegister {
   readonly linewise: boolean;
 }
 
+export type VimSearchDirection = "forward" | "backward";
+
+export interface VimSearchState {
+  /** Search direction: `/` and `*` are forward; `?` and `#` are backward. */
+  readonly direction: VimSearchDirection;
+  /** Pattern entered on the command line (or the word captured by `*`/`#`). */
+  readonly query: string;
+}
+
 export interface VimPluginState {
   /** Whether Vim modal editing is currently enabled. */
   readonly enabled: boolean;
@@ -28,6 +37,10 @@ export interface VimPluginState {
   readonly pending: string;
   /** Unnamed register containing the last yanked or deleted content. */
   readonly register: VimRegister | null;
+  /** Active `/` or `?` command-line prompt; null when not typing a search. */
+  readonly search: VimSearchState | null;
+  /** One-off command-line message from the last search (e.g. "Pattern not found: foo"). */
+  readonly searchMessage: string | null;
 }
 
 export interface VimClipboard {
@@ -65,6 +78,11 @@ export type FindKind = "f" | "F" | "t" | "T";
 export interface LastFind {
   readonly kind: FindKind;
   readonly char: string;
+}
+
+export interface LastSearch extends VimSearchState {
+  /** Whether matches must have word-character boundaries (`*` / `#`). */
+  readonly wholeWord?: boolean;
 }
 
 export interface LineRange {
@@ -149,6 +167,7 @@ export interface VimInternalState extends VimPluginState {
   readonly awaitingChar: FindKind | "r" | null;
   readonly goalColumn: number | null;
   readonly lastFind: LastFind | null;
+  readonly lastSearch: LastSearch | null;
   readonly visualAnchor: number | null;
   readonly visualHead: number | null;
   readonly lastChange: DotAction | null;
