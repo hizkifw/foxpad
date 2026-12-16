@@ -22,12 +22,14 @@ import {
   reverseFindKind,
 } from "./motions";
 import {
+  appendRegisters,
   applyCharwiseOperator,
   applyLinewiseOperator,
   joinLines,
   openNewLine,
   pasteOverSelection,
   pasteRegister,
+  registerFromText,
   replaceChars,
   toggleCaseRange,
   type EditOutcome,
@@ -46,6 +48,7 @@ import type {
   VimMode,
   VimOptions,
   VimPluginState,
+  VimRegister,
   VimSearchDirection,
   VimSearchState,
 } from "./types";
@@ -64,10 +67,20 @@ type VimMetaPatch = Partial<VimInternalState> & {
 function formatPending(
   st: Pick<
     VimInternalState,
-    "operator" | "operatorCount" | "countStr" | "prefix" | "awaitingChar" | "awaitingMark" | "awaitingObject"
+    | "operator"
+    | "operatorCount"
+    | "countStr"
+    | "prefix"
+    | "awaitingChar"
+    | "awaitingMark"
+    | "awaitingObject"
+    | "awaitingRegister"
+    | "selectedRegister"
   >,
 ): string {
   let out = "";
+  if (st.awaitingRegister) out += '"';
+  else if (st.selectedRegister) out += `"${st.selectedRegister}`;
   if (st.operatorCount !== null) out += String(st.operatorCount);
   if (st.operator) out += st.operator;
   if (st.countStr) out += st.countStr;
@@ -92,6 +105,8 @@ function clearPendingFields(): Partial<VimInternalState> {
     awaitingChar: null,
     awaitingMark: null,
     awaitingObject: null,
+    awaitingRegister: false,
+    selectedRegister: null,
     search: null,
   };
 }
@@ -105,6 +120,9 @@ function initialState(options: VimOptions): VimInternalState {
     pending: "",
     register: null,
     marks: {},
+    registers: {},
+    awaitingRegister: false,
+    selectedRegister: null,
     countStr: "",
     operator: null,
     operatorCount: null,
@@ -376,6 +394,47 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     }
   }
 
+  function resolveRegisterForPaste(
+    view: EditorView,
+    st: VimInternalState,
+    target: string,
+    onAsync: (reg: ReturnType<typeof registerFromText>) => void,
+  ):
+    | { readonly kind: "register"; readonly reg: NonNullable<VimInternalState["register"]> }
+    | { readonly kind: "pending" }
+    | { readonly kind: "missing" } {
+    if (target === "_") return { kind: "missing" };
+    if (target === "+" || target === "*") {
+      const reader = options.clipboard?.readText;
+      if (reader) {
+        let value: string | Promise<string> | undefined;
+        try {
+          value = reader();
+        } catch {
+          value = undefined;
+        }
+        if (typeof value === "string") {
+          const reg = registerFromText(view.state, value);
+          if (reg.text) return { kind: "register", reg };
+        } else if (value && typeof (value as Promise<string>).then === "function") {
+          void (value as Promise<string>).then(
+            (text) => {
+              if (typeof text !== "string" || !text) return;
+              if ((view as unknown as { isDestroyed?: boolean }).isDestroyed) return;
+              if (!vimPluginKey.getState(view.state)) return;
+              const reg = registerFromText(view.state, text);
+              if (reg.text) onAsync(reg);
+            },
+            () => undefined,
+          );
+          return { kind: "pending" };
+        }
+      }
+    }
+    const cached = !target || target === '"' ? st.register : st.registers?.[target] ?? null;
+    return cached ? { kind: "register", reg: cached } : { kind: "missing" };
+  }
+
   function dispatchPatch(view: EditorView, tr: Transaction | null, patch: Partial<VimInternalState>): void {
     const tx = tr ?? view.state.tr;
     // Selection/state-only transactions (motions, modes, prompts, post-undo cleanup) must not enter
@@ -463,10 +522,32 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       mirrorYank?: boolean;
       lastChange?: DotAction | null;
       recording?: InsertRecording | null;
+      registerTarget?: string;
     } = {},
   ): void {
-    if (opts.mirrorYank && outcome.register) {
-      mirrorClipboard(outcome.register.text);
+    let registerPatch: Partial<VimInternalState> = {};
+    if (outcome.register) {
+      const target = opts.registerTarget ?? st.selectedRegister ?? '"';
+      if (target !== "_") {
+        const reg = outcome.register;
+        const registers: Record<string, VimRegister> = { ...(st.registers ?? {}) };
+        if (opts.mirrorYank) registers["0"] = reg;
+        else registers["-"] = reg;
+        if (target === "+" || target === "*") {
+          registers[target] = reg;
+          mirrorClipboard(reg.text);
+        } else {
+          if (/^[a-zA-Z]$/.test(target)) {
+            const lower = target.toLowerCase();
+            if (target === lower) registers[lower] = reg;
+            else registers[lower] = registers[lower] ? appendRegisters(registers[lower], reg) : reg;
+          } else if (target !== '"') {
+            registers[target] = reg;
+          }
+          if (opts.mirrorYank) mirrorClipboard(reg.text);
+        }
+        registerPatch = { register: reg, registers };
+      }
     }
     let tr = outcome.tr;
     if (!tr && outcome.cursorPos !== undefined) {
@@ -500,7 +581,7 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       visualAnchor: null,
       visualHead: null,
       ...(markPatch ? { marks: markPatch } : {}),
-      ...(outcome.register ? { register: outcome.register } : {}),
+      ...registerPatch,
       ...(opts.lastChange !== undefined
         ? { lastChange: opts.lastChange }
         : !outcome.enterInsert
@@ -740,11 +821,22 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       }
       case "p":
       case "P": {
-        if (!st.register) {
+        const target = st.selectedRegister ?? '"';
+        const resolved = resolveRegisterForPaste(view, st, target, (reg) => {
+          const latest = vimPluginKey.getState(view.state);
+          if (!latest) return;
+          const outcome = pasteRegister(view.state, reg, cmd === "p", count);
+          applyOutcome(view, latest, outcome, {});
+        });
+        if (resolved.kind === "pending") {
+          dispatchPatch(view, null, { awaitingRegister: false, selectedRegister: null });
+          return true;
+        }
+        if (resolved.kind === "missing") {
           dispatchPatch(view, null, { ...clearPendingFields() });
           return true;
         }
-        const outcome = pasteRegister(view.state, st.register, cmd === "p", count);
+        const outcome = pasteRegister(view.state, resolved.reg, cmd === "p", count);
         applyOutcome(view, st, outcome, { lastChange });
         return true;
       }
@@ -1131,13 +1223,32 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     }
 
     if (key === "p" || key === "P") {
-      if (!view.editable || !st.register) {
+      const target = st.selectedRegister ?? '"';
+      if (!view.editable || target === "_") {
+        exitToNormal(view, st);
+        return true;
+      }
+      const resolved = resolveRegisterForPaste(view, st, target, (reg) => {
+        const latest = vimPluginKey.getState(view.state);
+        if (!latest || (latest.mode !== "visual" && latest.mode !== "visual-line")) return;
+        const doc2 = view.state.doc;
+        const anchor2 = latest.visualAnchor ?? clampToNormalPos(doc2, view.state.selection.anchor);
+        const head2 = latest.visualHead ?? clampToNormalPos(doc2, view.state.selection.head);
+        const r2 = visualRange(doc2, anchor2, head2);
+        const outcome = pasteOverSelection(view.state, r2.from, r2.to, latest.mode === "visual-line", reg);
+        applyOutcome(view, latest, outcome);
+      });
+      if (resolved.kind === "pending") {
+        dispatchPatch(view, null, { awaitingRegister: false, selectedRegister: null });
+        return true;
+      }
+      if (resolved.kind === "missing") {
         exitToNormal(view, st);
         return true;
       }
       const r = visualRange(doc, anchor, head);
-      const outcome = pasteOverSelection(view.state, r.from, r.to, linewise, st.register);
-      applyOutcome(view, st, outcome);
+      const outcome = pasteOverSelection(view.state, r.from, r.to, linewise, resolved.reg);
+      applyOutcome(view, st, outcome, { registerTarget: '"' });
       return true;
     }
 
@@ -1358,6 +1469,17 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       );
     }
 
+    // Awaiting a register name after `"`.
+    if (st.awaitingRegister) {
+      event.preventDefault();
+      if (key.length !== 1 || !/^[a-zA-Z0-9"+\-*_]$/.test(key)) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      dispatchPatch(view, null, { awaitingRegister: false, selectedRegister: key });
+      return true;
+    }
+
     // Prefix `g` commands (`gg`, `ge`, `gE`, `gj`, `gk`, `g*`, `g#`).
     if (st.prefix === "g") {
       event.preventDefault();
@@ -1508,6 +1630,11 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     if (key === "`" || key === "'") {
       event.preventDefault();
       dispatchPatch(view, null, { awaitingMark: key });
+      return true;
+    }
+    if (key === '"') {
+      event.preventDefault();
+      dispatchPatch(view, null, { awaitingRegister: true });
       return true;
     }
     if (

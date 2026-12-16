@@ -46,8 +46,10 @@ export interface VimPluginState {
 }
 
 export interface VimClipboard {
-  /** Optional hook to mirror yanked plain text to the host clipboard. */
+  /** Optional hook to mirror yanked/deleted plain text to the host clipboard. */
   writeText?: (text: string) => void | Promise<void>;
+  /** Optional hook to read plain text from the host clipboard for `"+p` / `"*p`. */
+  readText?: () => string | Promise<string>;
 }
 
 export interface VimOptions {
@@ -171,6 +173,9 @@ export interface VimInternalState extends VimPluginState {
   readonly awaitingChar: FindKind | "r" | null;
   readonly awaitingMark: "m" | "`" | "'" | null;
   readonly awaitingObject: "i" | "a" | null;
+  readonly awaitingRegister: boolean;
+  readonly selectedRegister: string | null;
+  readonly registers: Readonly<Record<string, VimRegister>>;
   readonly goalColumn: number | null;
   readonly lastFind: LastFind | null;
   readonly lastSearch: LastSearch | null;

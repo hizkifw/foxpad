@@ -148,6 +148,8 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOption
       onStateChange: opts.onVimStateChange ? (st) => opts.onVimStateChange?.(st) : undefined,
       clipboard: {
         writeText: (text) => (typeof navigator !== "undefined" ? navigator.clipboard?.writeText(text) : undefined),
+        readText: () =>
+          (typeof navigator !== "undefined" ? navigator.clipboard?.readText?.() : undefined) ?? Promise.resolve(""),
       },
     });
 

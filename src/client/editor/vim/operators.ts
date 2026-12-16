@@ -137,6 +137,38 @@ function extractLinewiseRegister(doc: PMNode, lines: readonly LineRange[], start
   return { slice: new Slice(Fragment.from(nodes), 0, 0), text, linewise: true };
 }
 
+/** Build a `VimRegister` from plain text (e.g. the host clipboard). */
+export function registerFromText(state: EditorState, text: string): VimRegister {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (!normalized) return { slice: Slice.empty, text: "", linewise: false };
+  if (!normalized.includes("\n")) {
+    return {
+      slice: new Slice(Fragment.from(state.schema.text(normalized)), 0, 0),
+      text: normalized,
+      linewise: false,
+    };
+  }
+  const content = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  const lines = content.split("\n");
+  const paraType = defaultBlockType(state.schema);
+  const nodes = lines.map((line) => paraType.create(null, line ? state.schema.text(line) : null));
+  return {
+    slice: new Slice(Fragment.from(nodes), 0, 0),
+    text: lines.join("\n"),
+    linewise: true,
+  };
+}
+
+/** Append `b` to `a` for uppercase named-register writes (`"Ayy`). */
+export function appendRegisters(a: VimRegister, b: VimRegister): VimRegister {
+  if (a.linewise !== b.linewise) return b;
+  return {
+    slice: new Slice(a.slice.content.append(b.slice.content), a.slice.openStart, b.slice.openEnd),
+    text: a.linewise ? `${a.text}\n${b.text}` : a.text + b.text,
+    linewise: a.linewise,
+  };
+}
+
 /** Extract a characterwise `VimRegister` covering `[from, to)`. */
 function extractCharwiseRegister(doc: PMNode, from: number, to: number): VimRegister {
   const safeFrom = Math.max(0, Math.min(from, doc.content.size));

@@ -764,6 +764,100 @@ describe("prosemirror-vim standalone plugin", () => {
     pending.cleanup();
   });
 
+  test("named registers, append, yank/delete registers, and black hole register", () => {
+    // Named registers and pending status.
+    const named = setupStandalone(["one", "two"]);
+    press(named.view, '"');
+    expect(getVimState(named.view.state)?.pending).toBe('"');
+    press(named.view, "a");
+    expect(getVimState(named.view.state)?.pending).toBe('"a');
+    keys(named.view, "yy");
+    expect(getVimState(named.view.state)?.pending).toBe("");
+    expect(getVimState(named.view.state)?.register?.text).toBe("one");
+    keys(named.view, "j");
+    keys(named.view, '"ap');
+    expect(named.textLines()).toEqual(["one", "two", "one"]);
+    named.cleanup();
+
+    // Uppercase register appends.
+    const append = setupStandalone(["one", "two"]);
+    keys(append.view, '"ayy');
+    keys(append.view, 'j"Ayy');
+    keys(append.view, '"ap');
+    expect(append.textLines()).toEqual(["one", "two", "one", "two"]);
+    append.cleanup();
+
+    // Yank register `0` is not overwritten by deletes; unnamed register is.
+    const yankReg = setupStandalone(["first", "second"]);
+    keys(yankReg.view, "yy");
+    keys(yankReg.view, "jdd");
+    expect(getVimState(yankReg.view.state)?.register?.text).toBe("second");
+    keys(yankReg.view, '"0p');
+    expect(yankReg.textLines()).toEqual(["first", "first"]);
+    yankReg.cleanup();
+
+    // Named register with an operator.
+    const operator = setupStandalone(["one two three"]);
+    keys(operator.view, '"adw');
+    expect(getVimState(operator.view.state)?.register?.text).toBe("one ");
+    expect(operator.textLines()).toEqual(["two three"]);
+    operator.cleanup();
+
+    // Black hole register discards deletes without touching unnamed register or clipboard.
+    const copied: string[] = [];
+    const blackhole = setupStandalone(["abc"], { clipboard: { writeText: (t) => void copied.push(t) } });
+    keys(blackhole.view, "yy");
+    expect(copied).toEqual(["abc"]);
+    keys(blackhole.view, '"_x');
+    expect(blackhole.textLines()).toEqual(["bc"]);
+    expect(getVimState(blackhole.view.state)?.register?.text).toBe("abc");
+    expect(copied).toEqual(["abc"]);
+    blackhole.cleanup();
+
+    // Invalid register names cancel the prefix.
+    const bad = setupStandalone(["abc"]);
+    press(bad.view, '"');
+    press(bad.view, "!");
+    expect(getVimState(bad.view.state)?.pending).toBe("");
+    bad.cleanup();
+  });
+
+  test("system clipboard registers (+, *) read/write and async paste", async () => {
+    let clip = "";
+    const { view, textLines, cleanup } = setupStandalone(["alpha"], {
+      clipboard: {
+        writeText: (t) => {
+          clip = t;
+        },
+        readText: () => clip,
+      },
+    });
+
+    // `"+yy` writes to the host clipboard and stores the system register.
+    keys(view, '"+yy');
+    expect(clip).toBe("alpha");
+    expect(getVimState(view.state)?.register?.text).toBe("alpha");
+
+    // External clipboard content is pasted by `"+P`.
+    clip = "beta";
+    keys(view, '"+P');
+    expect(textLines()[0].startsWith("beta")).toBe(true);
+    cleanup();
+
+    // Async clipboard read resolves and pastes.
+    let asyncClip = "gamma";
+    const asyncView = setupStandalone(["delta"], {
+      clipboard: {
+        writeText: () => undefined,
+        readText: () => Promise.resolve(asyncClip),
+      },
+    });
+    keys(asyncView.view, '"+P');
+    await tick();
+    expect(asyncView.textLines()[0].startsWith("gamma")).toBe(true);
+    asyncView.cleanup();
+  });
+
   test("undo (u), redo (Ctrl-r), and dot repeat (.)", () => {
     const { view, textLines, cleanup } = setupStandalone(["one two three", "four five"]);
 
