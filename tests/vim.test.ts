@@ -684,6 +684,86 @@ describe("prosemirror-vim standalone plugin", () => {
     cleanup();
   });
 
+  test("text objects: words, quotes, brackets, paragraphs, Visual mode, and dot repeat", () => {
+    // Inner/around word and change word.
+    const words = setupStandalone(["one two three"]);
+    keys(words.view, "diw");
+    expect(words.textLines()).toEqual([" two three"]);
+    words.cleanup();
+
+    const around = setupStandalone(["one two three"]);
+    keys(around.view, "wdaw");
+    expect(around.textLines()).toEqual(["one three"]);
+    around.cleanup();
+
+    const change = setupStandalone(["one two"]);
+    keys(change.view, "wciw");
+    expect(getVimState(change.view.state)?.mode).toBe("insert");
+    keys(change.view, "TWO");
+    press(change.view, "Escape");
+    expect(change.textLines()).toEqual(["one TWO"]);
+    change.cleanup();
+
+    // Big WORD object and dot-repeat of a text object.
+    const bigWord = setupStandalone(["foo-bar baz"]);
+    keys(bigWord.view, "diW");
+    expect(bigWord.textLines()).toEqual([" baz"]);
+    bigWord.cleanup();
+
+    const repeat = setupStandalone(["one two"]);
+    keys(repeat.view, "diw");
+    expect(repeat.textLines()).toEqual([" two"]);
+    keys(repeat.view, "w.");
+    expect(repeat.textLines()).toEqual([" "]);
+    repeat.cleanup();
+
+    // Quotes: inner keeps delimiters, around removes them.
+    const innerQuote = setupStandalone(['say "hello world" now']);
+    keys(innerQuote.view, 'f"di"');
+    expect(innerQuote.textLines()).toEqual(['say "" now']);
+    innerQuote.cleanup();
+
+    const aroundQuote = setupStandalone(['say "hello world" now']);
+    keys(aroundQuote.view, 'f"da"');
+    expect(aroundQuote.textLines()).toEqual(["say  now"]);
+    aroundQuote.cleanup();
+
+    // Brackets: i( deletes inside, a( removes the parentheses too.
+    const innerParen = setupStandalone(["alpha (beta gamma) delta"]);
+    keys(innerParen.view, "f(di(");
+    expect(innerParen.textLines()).toEqual(["alpha () delta"]);
+    innerParen.cleanup();
+
+    const aroundParen = setupStandalone(["alpha (beta gamma) delta"]);
+    keys(aroundParen.view, "f(da(");
+    expect(aroundParen.textLines()).toEqual(["alpha  delta"]);
+    aroundParen.cleanup();
+
+    // Visual mode text object selects the word, then an operator applies to it.
+    const visual = setupStandalone(["one two"]);
+    keys(visual.view, "viw");
+    expect(getVimState(visual.view.state)?.mode).toBe("visual");
+    expect(visual.view.dom.querySelector(".ProseMirror-vim-cursor")?.textContent).toBe("e");
+    press(visual.view, "d");
+    expect(visual.textLines()).toEqual([" two"]);
+    visual.cleanup();
+
+    // Paragraph text object is linewise (deletes the whole paragraph block).
+    const paragraph = setupStandalone(["first para", "", "second para"]);
+    keys(paragraph.view, "dip");
+    expect(paragraph.textLines()).toEqual(["", "second para"]);
+    paragraph.cleanup();
+
+    // Pending status shows the text-object prefix while waiting for the object character.
+    const pending = setupStandalone(["one two"]);
+    press(pending.view, "d");
+    press(pending.view, "i");
+    expect(getVimState(pending.view.state)?.pending).toBe("di");
+    press(pending.view, "Escape");
+    expect(getVimState(pending.view.state)?.pending).toBe("");
+    pending.cleanup();
+  });
+
   test("undo (u), redo (Ctrl-r), and dot repeat (.)", () => {
     const { view, textLines, cleanup } = setupStandalone(["one two three", "four five"]);
 

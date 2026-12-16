@@ -33,6 +33,7 @@ import {
   type EditOutcome,
 } from "./operators";
 import { findSearchMatches, pickSearchMatch, wordAtPos } from "./search";
+import { resolveTextObject } from "./textobjects";
 import type {
   DotAction,
   FindKind,
@@ -51,6 +52,7 @@ import type {
 
 const MAX_COUNT = 10_000;
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Dead", "Process", "AltGraph"]);
+const TEXT_OBJECT_KEYS = new Set(["w", "W", '"', "'", "`", "(", ")", "b", "[", "]", "{", "}", "B", "<", ">", "p"]);
 
 export const vimPluginKey = new PluginKey<VimInternalState>("prosemirror-vim");
 
@@ -60,7 +62,10 @@ type VimMetaPatch = Partial<VimInternalState> & {
 };
 
 function formatPending(
-  st: Pick<VimInternalState, "operator" | "operatorCount" | "countStr" | "prefix" | "awaitingChar" | "awaitingMark">,
+  st: Pick<
+    VimInternalState,
+    "operator" | "operatorCount" | "countStr" | "prefix" | "awaitingChar" | "awaitingMark" | "awaitingObject"
+  >,
 ): string {
   let out = "";
   if (st.operatorCount !== null) out += String(st.operatorCount);
@@ -69,6 +74,7 @@ function formatPending(
   if (st.prefix) out += st.prefix;
   if (st.awaitingChar) out += st.awaitingChar;
   if (st.awaitingMark) out += st.awaitingMark;
+  if (st.awaitingObject) out += st.awaitingObject;
   return out;
 }
 
@@ -85,6 +91,7 @@ function clearPendingFields(): Partial<VimInternalState> {
     prefix: null,
     awaitingChar: null,
     awaitingMark: null,
+    awaitingObject: null,
     search: null,
   };
 }
@@ -104,6 +111,7 @@ function initialState(options: VimOptions): VimInternalState {
     prefix: null,
     awaitingChar: null,
     awaitingMark: null,
+    awaitingObject: null,
     goalColumn: null,
     lastFind: null,
     search: null,
@@ -514,35 +522,52 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     if (op !== "y" && !view.editable) return true;
     const doc = view.state.doc;
     const curPos = clampToNormalPos(doc, view.state.selection.head);
-    const result = resolveMotion(doc, view, curPos, spec, count, st.goalColumn, {
-      forOperator: true,
-      forChange: op === "c",
-      hasExplicitCount: explicitCount,
-      marks: st.marks,
-    });
-    if (!result) {
-      dispatchPatch(view, null, { ...clearPendingFields() });
-      return true;
-    }
 
     let outcome: EditOutcome;
-    if (result.linewise) {
-      const lines = getAllLines(doc);
-      const startIdx = getLineIndexAt(lines, curPos);
-      const endIdx = getLineIndexAt(lines, result.pos);
-      outcome = applyLinewiseOperator(view.state, op, startIdx, endIdx);
-    } else {
-      let from = Math.min(curPos, result.pos);
-      let to = Math.max(curPos, result.pos);
-      if (result.inclusive) {
-        if (result.pos >= curPos) {
-          to = Math.min(doc.content.size, to + charSizeAt(doc, to));
-        } else {
-          // Backward inclusive motion (e.g. `ge`, `%` backwards): include char under starting cursor too.
-          to = Math.min(doc.content.size, to + charSizeAt(doc, to));
-        }
+    if (spec.kind === "textobject") {
+      const range = resolveTextObject(doc, curPos, spec.inner, spec.object);
+      if (!range) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
       }
-      outcome = applyCharwiseOperator(view.state, op, from, to);
+      if (range.linewise) {
+        const lines = getAllLines(doc);
+        const startIdx = getLineIndexAt(lines, range.from);
+        const endIdx = getLineIndexAt(lines, range.to);
+        outcome = applyLinewiseOperator(view.state, op, startIdx, endIdx);
+      } else {
+        outcome = applyCharwiseOperator(view.state, op, range.from, range.to);
+      }
+    } else {
+      const result = resolveMotion(doc, view, curPos, spec, count, st.goalColumn, {
+        forOperator: true,
+        forChange: op === "c",
+        hasExplicitCount: explicitCount,
+        marks: st.marks,
+      });
+      if (!result) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+
+      if (result.linewise) {
+        const lines = getAllLines(doc);
+        const startIdx = getLineIndexAt(lines, curPos);
+        const endIdx = getLineIndexAt(lines, result.pos);
+        outcome = applyLinewiseOperator(view.state, op, startIdx, endIdx);
+      } else {
+        let from = Math.min(curPos, result.pos);
+        let to = Math.max(curPos, result.pos);
+        if (result.inclusive) {
+          if (result.pos >= curPos) {
+            to = Math.min(doc.content.size, to + charSizeAt(doc, to));
+          } else {
+            // Backward inclusive motion (e.g. `ge`, `%` backwards): include char under starting cursor too.
+            to = Math.min(doc.content.size, to + charSizeAt(doc, to));
+          }
+        }
+        outcome = applyCharwiseOperator(view.state, op, from, to);
+      }
     }
 
     const lastChange: DotAction | undefined =
@@ -818,6 +843,45 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       (st.mode === "visual" || st.mode === "visual-line") && st.visualHead !== null
         ? st.visualHead
         : view.state.selection.head;
+
+    if (spec.kind === "textobject") {
+      if (st.mode !== "visual" && st.mode !== "visual-line") {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      const range = resolveTextObject(doc, clampToNormalPos(doc, basePos), spec.inner, spec.object);
+      if (!range) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      if (range.linewise) {
+        const lines = getAllLines(doc);
+        const sIdx = getLineIndexAt(lines, range.from);
+        const eIdx = getLineIndexAt(lines, range.to);
+        const anchor = lines[sIdx] ? lines[sIdx].from : range.from;
+        const head = lines[eIdx] ? clampToNormalPos(doc, lines[eIdx].to) : range.to;
+        const sel = makeVisualSelection(doc, "visual-line", anchor, head);
+        dispatchPatch(view, view.state.tr.setSelection(sel).scrollIntoView(), {
+          mode: "visual-line",
+          ...clearPendingFields(),
+          goalColumn: null,
+          visualAnchor: anchor,
+          visualHead: head,
+        });
+        return true;
+      }
+      const anchor = clampToNormalPos(doc, range.from);
+      const head = clampToNormalPos(doc, range.to > range.from ? range.to - 1 : range.from);
+      const sel = makeVisualSelection(doc, "visual", anchor, head);
+      dispatchPatch(view, view.state.tr.setSelection(sel).scrollIntoView(), {
+        mode: "visual",
+        ...clearPendingFields(),
+        goalColumn: null,
+        visualAnchor: anchor,
+        visualHead: head,
+      });
+      return true;
+    }
 
     const result = resolveMotion(doc, view, basePos, spec, count, st.goalColumn, {
       forOperator: false,
@@ -1278,6 +1342,22 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
       );
     }
 
+    // Awaiting the object character for a text object (`iw`, `a"`, `i(`, ...).
+    if (st.awaitingObject) {
+      event.preventDefault();
+      if (key.length !== 1 || !TEXT_OBJECT_KEYS.has(key)) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      return applyMotion(
+        view,
+        st,
+        { kind: "textobject", inner: st.awaitingObject === "i", object: key },
+        effectiveCount(st),
+        hasExplicitCount(st),
+      );
+    }
+
     // Prefix `g` commands (`gg`, `ge`, `gE`, `gj`, `gk`, `g*`, `g#`).
     if (st.prefix === "g") {
       event.preventDefault();
@@ -1428,6 +1508,14 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     if (key === "`" || key === "'") {
       event.preventDefault();
       dispatchPatch(view, null, { awaitingMark: key });
+      return true;
+    }
+    if (
+      (st.operator || st.mode === "visual" || st.mode === "visual-line") &&
+      (key === "i" || key === "a")
+    ) {
+      event.preventDefault();
+      dispatchPatch(view, null, { awaitingObject: key });
       return true;
     }
 

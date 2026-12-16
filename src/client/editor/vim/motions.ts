@@ -733,6 +733,8 @@ export function resolveMotion(
     }
   }
 
+  if (spec.kind === "textobject") return null;
+
   switch (spec.key) {
     case "h":
     case "ArrowLeft": {

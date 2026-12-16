@@ -104,7 +104,8 @@ export type MotionSpec =
   | { readonly kind: "simple"; readonly key: string }
   | { readonly kind: "g"; readonly key: string }
   | { readonly kind: "find"; readonly findKind: FindKind; readonly char: string }
-  | { readonly kind: "mark"; readonly mark: string; readonly linewise: boolean };
+  | { readonly kind: "mark"; readonly mark: string; readonly linewise: boolean }
+  | { readonly kind: "textobject"; readonly inner: boolean; readonly object: string };
 
 export interface MotionResult {
   /** Target position after the motion. */
@@ -169,6 +170,7 @@ export interface VimInternalState extends VimPluginState {
   readonly prefix: "g" | null;
   readonly awaitingChar: FindKind | "r" | null;
   readonly awaitingMark: "m" | "`" | "'" | null;
+  readonly awaitingObject: "i" | "a" | null;
   readonly goalColumn: number | null;
   readonly lastFind: LastFind | null;
   readonly lastSearch: LastSearch | null;
