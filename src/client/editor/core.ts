@@ -138,6 +138,7 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOption
   let destroyed = false;
   let vimWanted = !!opts.vimMode;
   let vimInstalled = false;
+  let autoPunctuationWanted = !!opts.autoPunctuation;
 
   const makeVimPlugin = (mod: VimModule) =>
     mod.vim({
@@ -245,10 +246,15 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOption
         if (!vimInstalled) {
           if (!vimWanted) return;
           vimInstalled = true;
-          const existing = view.state.plugins;
-          const insertAt = Math.min(2, existing.length);
-          const next = [...existing.slice(0, insertAt), makeVimPlugin(mod), ...existing.slice(insertAt)];
-          view.updateState(view.state.reconfigure({ plugins: next }));
+          // Rebuild the EditorState from scratch rather than reconfiguring: changing the plugin list
+          // destroys and recreates plugin views, and y-prosemirror's destroyed UndoManager cannot be reused.
+          const nextState = EditorState.create({
+            doc: view.state.doc,
+            selection: view.state.selection,
+            storedMarks: view.state.storedMarks,
+            plugins: buildPlugins(schema, fragment, makeVimPlugin(mod), autoPunctuationWanted),
+          });
+          view.updateState(nextState);
         } else {
           mod.setVimEnabled(view, vimWanted);
         }
@@ -261,7 +267,10 @@ export function createEditor(mount: HTMLElement, ydoc: Y.Doc, opts: EditorOption
   return {
     view,
     setVimMode: applyVimMode,
-    setAutoPunctuation: (enabled) => setAutoPunctuationEnabled(view, enabled),
+    setAutoPunctuation: (enabled) => {
+      autoPunctuationWanted = enabled;
+      setAutoPunctuationEnabled(view, enabled);
+    },
     focus: () => view.focus(),
     destroy: () => {
       destroyed = true;

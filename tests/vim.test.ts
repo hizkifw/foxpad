@@ -628,6 +628,8 @@ describe("Foxpad Vim integration (GFM + Yjs)", () => {
     // Undo via `u` (backed by yUndoPlugin) and redo via `Ctrl-r`.
     press(view, "u");
     expect(md()).toBe("Hello **bold** world\n");
+    // A selection-only Vim motion after undo must not clear the redo stack via a history sync.
+    press(view, "l");
     press(view, "r", { ctrlKey: true });
     expect(md()).toBe("Hello **bold** world**bold**\n");
 

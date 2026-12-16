@@ -314,6 +314,9 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
 
   function dispatchPatch(view: EditorView, tr: Transaction | null, patch: Partial<VimInternalState>): void {
     const tx = tr ?? view.state.tr;
+    // Selection/state-only transactions (motions, modes, prompts, post-undo cleanup) must not enter
+    // y-prosemirror's undo history: a sync transaction after undo would immediately clear the redo stack.
+    if (!tx.docChanged && tx.getMeta("addToHistory") === undefined) tx.setMeta("addToHistory", false);
     const keepsMessage = Object.prototype.hasOwnProperty.call(patch, "searchMessage");
     const fullPatch: VimMetaPatch = {
       ...(keepsMessage ? {} : { searchMessage: null }),
@@ -1101,9 +1104,11 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
           const latest = vimPluginKey.getState(view.state);
           if (latest) {
             const clamped = clampToNormalPos(view.state.doc, view.state.selection.head);
-            dispatchPatch(view, view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))).scrollIntoView(), {
-              ...clearPendingFields(),
-            });
+            dispatchPatch(
+              view,
+              view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))).scrollIntoView(),
+              { ...clearPendingFields() },
+            );
           }
         }
         return true;
@@ -1372,9 +1377,11 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
           if (!options.undo(view.state, view.dispatch, view)) break;
         }
         const clamped = clampToNormalPos(view.state.doc, view.state.selection.head);
-        dispatchPatch(view, view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))).scrollIntoView(), {
-          ...clearPendingFields(),
-        });
+        dispatchPatch(
+          view,
+          view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))).scrollIntoView(),
+          { ...clearPendingFields() },
+        );
       }
       return true;
     }
