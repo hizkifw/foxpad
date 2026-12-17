@@ -7,6 +7,7 @@
 import type { Slice } from "prosemirror-model";
 import type { Command } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
+import type { ExCommandSpec, VimCommandLineState } from "./ex/types";
 
 export type VimMode = "normal" | "insert" | "visual" | "visual-line";
 
@@ -41,7 +42,9 @@ export interface VimPluginState {
   readonly marks: Readonly<Record<string, number>>;
   /** Active `/` or `?` command-line prompt; null when not typing a search. */
   readonly search: VimSearchState | null;
-  /** One-off command-line message from the last search (e.g. "Pattern not found: foo"). */
+  /** Active `:` Ex command-line prompt; null when not typing an Ex command. */
+  readonly commandLine: VimCommandLineState | null;
+  /** One-off command-line message from the last search/Ex command (e.g. "Pattern not found: foo"). */
   readonly searchMessage: string | null;
 }
 
@@ -63,6 +66,8 @@ export interface VimOptions {
   redo?: Command;
   /** Optional clipboard integration for mirroring yanked text. */
   clipboard?: VimClipboard;
+  /** Additional host Ex commands registered alongside the built-ins. */
+  exCommands?: readonly ExCommandSpec[];
   /** Called whenever `enabled`, `mode`, or `pending` changes. */
   onStateChange?: (state: VimPluginState, view: EditorView) => void;
   /**
@@ -179,6 +184,8 @@ export interface VimInternalState extends VimPluginState {
   readonly jumpList: readonly number[];
   readonly jumpIndex: number;
   readonly lastVisualMode: "visual" | "visual-line" | null;
+  readonly commandHistory: readonly string[];
+  readonly commandHistoryIndex: number;
   readonly goalColumn: number | null;
   readonly lastFind: LastFind | null;
   readonly lastSearch: LastSearch | null;

@@ -603,6 +603,22 @@ async function boot(
     }
     vimIndicator.setVisible(true);
     vimStatusEl.dataset.mode = st.mode;
+    if (st.commandLine) {
+      const { text, cursor } = st.commandLine;
+      const safeCursor = Math.max(0, Math.min(text.length, cursor));
+      const prompt = document.createElement("span");
+      prompt.className = "fp-vim-command";
+      const before = document.createElement("span");
+      before.textContent = `:${text.slice(0, safeCursor)}`;
+      const caret = document.createElement("span");
+      caret.className = "fp-vim-caret";
+      caret.setAttribute("aria-hidden", "true");
+      const after = document.createElement("span");
+      after.textContent = text.slice(safeCursor);
+      prompt.append(before, caret, after);
+      vimStatusEl.replaceChildren(prompt);
+      return;
+    }
     if (st.search) {
       const prompt = document.createElement("span");
       prompt.className = "fp-vim-search";

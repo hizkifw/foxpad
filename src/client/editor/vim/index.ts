@@ -14,3 +14,4 @@ export type {
   VimSearchDirection,
   VimSearchState,
 } from "./types";
+export type { ExCommandContext, ExCommandSpec, ExResult, VimCommandLineState } from "./ex/types";

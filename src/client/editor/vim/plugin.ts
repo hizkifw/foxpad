@@ -34,6 +34,24 @@ import {
   toggleCaseRange,
   type EditOutcome,
 } from "./operators";
+import {
+  backspaceBuffer,
+  createCommandLine,
+  createExRegistry,
+  deleteBuffer,
+  deleteToStartBuffer,
+  deleteWordBackwardBuffer,
+  ExError,
+  insertBufferText,
+  moveBufferCursor,
+  moveBufferCursorToEnd,
+  moveBufferCursorToStart,
+  parseExLine,
+  replaceBuffer,
+  resolveExRange,
+  type CommandLineBuffer,
+  type ExCommandContext,
+} from "./ex";
 import { findSearchMatches, pickSearchMatch, wordAtPos } from "./search";
 import { resolveTextObject } from "./textobjects";
 import type {
@@ -108,6 +126,7 @@ function clearPendingFields(): Partial<VimInternalState> {
     awaitingObject: null,
     awaitingRegister: false,
     selectedRegister: null,
+    commandLine: null,
     search: null,
   };
 }
@@ -127,6 +146,9 @@ function initialState(options: VimOptions): VimInternalState {
     jumpList: [],
     jumpIndex: -1,
     lastVisualMode: null,
+    commandLine: null,
+    commandHistory: [],
+    commandHistoryIndex: -1,
     countStr: "",
     operator: null,
     operatorCount: null,
@@ -153,6 +175,7 @@ function toPublicState(st: VimInternalState): VimPluginState {
     register: st.register,
     marks: st.marks,
     search: st.search,
+    commandLine: st.commandLine,
     searchMessage: st.searchMessage,
   };
 }
@@ -423,6 +446,7 @@ export function setVimMode(view: EditorView, mode: VimMode): void {
 
 export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
   const isMac = typeof navigator !== "undefined" && /Mac|iP(hone|[oa]d)/.test(navigator.platform);
+  const exRegistry = createExRegistry(options.exCommands);
   let activeRecording: InsertRecording | null = null;
 
   function mirrorClipboard(text: string): void {
@@ -1202,6 +1226,212 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     return true;
   }
 
+  function startExPrompt(view: EditorView, st: VimInternalState): boolean {
+    let initial = "";
+    if (st.mode === "visual" || st.mode === "visual-line") {
+      const doc = view.state.doc;
+      const anchor = st.visualAnchor ?? clampToNormalPos(doc, view.state.selection.anchor);
+      const head = st.visualHead ?? clampToNormalPos(doc, view.state.selection.head);
+      const marks = visualMarksFor(doc, st.mode, anchor, head);
+      const land = clampToNormalPos(doc, head);
+      initial = "'<,'>";
+      const tr = view.state.tr.setSelection(TextSelection.near(doc.resolve(land))).scrollIntoView();
+      dispatchPatch(view, tr, {
+        mode: "normal",
+        lastVisualMode: st.mode,
+        ...clearPendingFields(),
+        goalColumn: null,
+        visualAnchor: null,
+        visualHead: null,
+        marks,
+        commandHistoryIndex: -1,
+        commandLine: { kind: "ex", ...createCommandLine(initial) },
+      });
+      return true;
+    }
+    dispatchPatch(view, null, {
+      ...clearPendingFields(),
+      commandHistoryIndex: -1,
+      commandLine: { kind: "ex", ...createCommandLine(initial) },
+    });
+    return true;
+  }
+
+  function handleExPrompt(view: EditorView, st: VimInternalState, event: KeyboardEvent): boolean {
+    const prompt = st.commandLine;
+    if (!prompt) return false;
+    const key = event.key;
+    const isEscape = key === "Escape" || (event.ctrlKey && !event.altKey && !event.metaKey && key === "[");
+    const isCtrlC = event.ctrlKey && !event.altKey && !event.metaKey && key.toLowerCase() === "c";
+    if (isEscape || isCtrlC) {
+      event.preventDefault();
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+    if (key === "Enter") {
+      event.preventDefault();
+      const trimmed = prompt.text.trim();
+      const history = st.commandHistory ?? [];
+      const nextHistory =
+        trimmed && history[history.length - 1] !== trimmed ? [...history, trimmed].slice(-100) : history;
+      dispatchPatch(view, null, {
+        ...clearPendingFields(),
+        commandLine: null,
+        commandHistory: nextHistory,
+        commandHistoryIndex: -1,
+      });
+      return executeExText(view, prompt.text);
+    }
+
+    const buffer: CommandLineBuffer = { text: prompt.text, cursor: prompt.cursor };
+    const setBuffer = (next: CommandLineBuffer, historyIndex = st.commandHistoryIndex): boolean => {
+      event.preventDefault();
+      dispatchPatch(view, null, {
+        commandLine: { kind: "ex", text: next.text, cursor: next.cursor },
+        commandHistoryIndex: historyIndex,
+      });
+      return true;
+    };
+
+    if (key === "Backspace" || (event.ctrlKey && !event.altKey && !event.metaKey && key.toLowerCase() === "h")) {
+      return setBuffer(backspaceBuffer(buffer));
+    }
+    if (key === "Delete") return setBuffer(deleteBuffer(buffer));
+    if (key === "ArrowLeft") return setBuffer(moveBufferCursor(buffer, -1));
+    if (key === "ArrowRight") return setBuffer(moveBufferCursor(buffer, 1));
+    if (key === "Home") return setBuffer(moveBufferCursorToStart(buffer));
+    if (key === "End") return setBuffer(moveBufferCursorToEnd(buffer));
+    if (key === "ArrowUp" || key === "ArrowDown") {
+      event.preventDefault();
+      const history = st.commandHistory ?? [];
+      if (history.length === 0) return true;
+      const current = st.commandHistoryIndex;
+      if (key === "ArrowUp") {
+        const target = current < 0 ? history.length - 1 : Math.max(0, current - 1);
+        return setBuffer(replaceBuffer(buffer, history[target]), target);
+      }
+      if (current < 0) return true;
+      const target = current + 1;
+      if (target >= history.length) return setBuffer(createCommandLine(""), -1);
+      return setBuffer(replaceBuffer(buffer, history[target]), target);
+    }
+
+    if (event.ctrlKey && !event.altKey && !event.metaKey) {
+      const lower = key.toLowerCase();
+      if (lower === "u") return setBuffer(deleteToStartBuffer(buffer));
+      if (lower === "w") return setBuffer(deleteWordBackwardBuffer(buffer));
+      if (lower === "a") return setBuffer(moveBufferCursorToStart(buffer));
+      if (lower === "e") return setBuffer(moveBufferCursorToEnd(buffer));
+      // Swallow other Ctrl chords so host/browser shortcuts (Ctrl-R, Ctrl-Z, ...) don't fire behind the prompt.
+      event.preventDefault();
+      return true;
+    }
+    if (event.metaKey || event.altKey) {
+      event.preventDefault();
+      return true;
+    }
+    if (key.length === 1) return setBuffer(insertBufferText(buffer, key));
+    event.preventDefault();
+    return true;
+  }
+
+  function executeExText(view: EditorView, rawText: string): boolean {
+    const latest = vimPluginKey.getState(view.state);
+    if (!latest) return true;
+
+    let parsed;
+    try {
+      parsed = parseExLine(rawText);
+    } catch (err) {
+      if (err instanceof ExError) {
+        dispatchPatch(view, null, { searchMessage: err.message });
+        return true;
+      }
+      throw err;
+    }
+    if (!parsed) {
+      dispatchPatch(view, null, { ...clearPendingFields() });
+      return true;
+    }
+
+    const doc = view.state.doc;
+    const currentPos = clampToNormalPos(doc, view.state.selection.head);
+    let range;
+    try {
+      range = resolveExRange(parsed.range, {
+        doc,
+        marks: latest.marks,
+        lastSearch: latest.lastSearch,
+        currentPos,
+      });
+    } catch (err) {
+      if (err instanceof ExError) {
+        dispatchPatch(view, null, { searchMessage: err.message });
+        return true;
+      }
+      throw err;
+    }
+
+    if (!parsed.name) {
+      const lines = getAllLines(doc);
+      const targetLine = lines[range.endIndex] ?? lines[range.startIndex];
+      if (!targetLine) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      const targetPos = firstNonBlankPos(doc, targetLine);
+      const tr = view.state.tr.setSelection(TextSelection.near(doc.resolve(targetPos))).scrollIntoView();
+      dispatchPatch(view, tr, {
+        ...clearPendingFields(),
+        goalColumn: null,
+        ...makeJumpPatch(latest, currentPos, targetPos),
+      });
+      return true;
+    }
+
+    let contextMessage: string | null | undefined;
+    const ctx: ExCommandContext = {
+      view,
+      range,
+      bang: parsed.bang,
+      args: parsed.args,
+      marks: latest.marks,
+      lastSearch: latest.lastSearch,
+      message: (text) => {
+        contextMessage = text;
+      },
+      applyOutcome: (outcome, opts) => {
+        if (outcome.tr?.docChanged && !view.editable) return;
+        const current = vimPluginKey.getState(view.state) ?? latest;
+        applyOutcome(view, current, outcome, opts ?? {});
+      },
+      dispatch: (tr, patch) => {
+        if (tr.docChanged && !view.editable) return;
+        dispatchPatch(view, tr, patch ?? {});
+      },
+      setLastSearch: (search) => {
+        dispatchPatch(view, null, { lastSearch: search });
+      },
+      getRegister: (name) => {
+        const key = /^[A-Z]$/.test(name) ? name.toLowerCase() : name;
+        const current = vimPluginKey.getState(view.state) ?? latest;
+        if (key === "_") return null;
+        if (key === '"') return current.register;
+        return current.registers?.[key] ?? null;
+      },
+    };
+
+    const result = exRegistry.execute(parsed.name, ctx);
+    if (!result.ok) {
+      dispatchPatch(view, null, { searchMessage: result.error });
+    } else if (result.message !== undefined) {
+      dispatchPatch(view, null, { searchMessage: result.message });
+    } else if (contextMessage !== undefined) {
+      dispatchPatch(view, null, { searchMessage: contextMessage });
+    }
+    return true;
+  }
+
   function reselectVisual(view: EditorView, st: VimInternalState): boolean {
     const doc = view.state.doc;
     const startRaw = st.marks["<"];
@@ -1401,6 +1631,11 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
 
     if (options.shouldIgnoreKey?.(event, toPublicState(st))) {
       return false;
+    }
+
+    // Active `:` Ex command-line prompt captures all input until Enter / Escape.
+    if (st.commandLine) {
+      return handleExPrompt(view, st, event);
     }
 
     // Active `/` or `?` command-line prompt captures all input until Enter / Escape.
@@ -1614,6 +1849,16 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
     if (!event.ctrlKey && (key === "/" || key === "?")) {
       event.preventDefault();
       return startSearchPrompt(view, key === "/" ? "forward" : "backward");
+    }
+
+    // Start `:` Ex command-line prompt.
+    if (!event.ctrlKey && key === ":") {
+      event.preventDefault();
+      if (st.operator) {
+        dispatchPatch(view, null, { ...clearPendingFields() });
+        return true;
+      }
+      return startExPrompt(view, st);
     }
 
     // Numeric count accumulation (`1`-`9`, or `0` when already accumulating a count).
@@ -2007,6 +2252,10 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
             prev?.search?.direction !== cur.search?.direction ||
             prev?.search?.query !== cur.search?.query ||
             prev?.searchMessage !== cur.searchMessage;
+          const commandLineChanged =
+            prev?.commandLine?.kind !== cur.commandLine?.kind ||
+            prev?.commandLine?.text !== cur.commandLine?.text ||
+            prev?.commandLine?.cursor !== cur.commandLine?.cursor;
           if (
             options.onStateChange &&
             (!prev ||
@@ -2014,7 +2263,8 @@ export function vim(options: VimOptions = {}): Plugin<VimInternalState> {
               prev.mode !== cur.mode ||
               prev.pending !== cur.pending ||
               prev.marks !== cur.marks ||
-              searchChanged)
+              searchChanged ||
+              commandLineChanged)
           ) {
             options.onStateChange(toPublicState(cur), view);
           }

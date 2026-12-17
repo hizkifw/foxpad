@@ -295,7 +295,8 @@ kbd {
   color: var(--fp-fg);
   font: 500 11.5px/1.3 var(--fp-font-mono);
 }
-.fp-vim-search {
+.fp-vim-search,
+.fp-vim-command {
   color: var(--fp-fg);
   font: 500 11.5px/1.3 var(--fp-font-mono);
   white-space: pre;
