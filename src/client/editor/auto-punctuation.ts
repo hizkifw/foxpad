@@ -40,7 +40,7 @@ function atParagraphStart(state: EditorState, start: number): boolean {
   return start === $start.start() && $start.parent.type.name === "paragraph";
 }
 
-type Guard = (state: EditorState, start: number) => boolean;
+type Guard = (state: EditorState, start: number, end: number) => boolean;
 
 /**
  * Replaces `match[group]` (or the whole match when `group` is 0) with `replacement`, keeping any
@@ -52,7 +52,7 @@ function rule(regexp: RegExp, replacement: string, group = 0, guard?: Guard): In
     regexp,
     (state: EditorState, match: RegExpMatchArray, start: number, end: number): Transaction | null => {
       if (!isAutoPunctuationEnabled(state)) return null;
-      if (guard && !guard(state, start)) return null;
+      if (guard && !guard(state, start, end)) return null;
       let insert = replacement;
       let from = start;
       const target = group ? match[group] : undefined;
@@ -75,8 +75,32 @@ function rule(regexp: RegExp, replacement: string, group = 0, guard?: Guard): In
 
 const notAtParagraphStart: Guard = (state, start) => !atParagraphStart(state, start);
 
-/** Characters after which a quote opens rather than closes. */
-const OPENERS = "(?:^|[\\s\\{\\[\\(\\<'\"\\u2018\\u201C\\u2013\\u2014])";
+/** True for an apostrophe (`it’s`) rather than a single closing quote. */
+function isApostrophe(text: string, index: number): boolean {
+  const before = text[index - 1] ?? "";
+  const after = text[index + 1] ?? "";
+  return /\w/.test(before) && /\w/.test(after);
+}
+
+/** True when the text before `end` in the current block has an unclosed quote of this kind. */
+function hasOpenQuote(state: EditorState, end: number, open: string, close: string, skipApostrophes = false): boolean {
+  const $pos = state.doc.resolve(end);
+  const text = $pos.parent.textBetween(0, $pos.parentOffset);
+  let balance = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === open) balance++;
+    else if (ch === close && !(skipApostrophes && isApostrophe(text, i)) && balance > 0) balance--;
+  }
+  return balance > 0;
+}
+
+/** After a dash, a quote closes an existing quotation instead of opening a new one. */
+const dashQuoteCloses = (open: string, close: string, skipApostrophes = false): Guard => (state, _start, end) =>
+  !hasOpenQuote(state, end, open, close, skipApostrophes);
+
+/** Characters after which a quote opens rather than closes (dashes handled separately). */
+const OPENERS = "(?:^|[\\s\\{\\[\\(\\<'\"\\u2018\\u201C])";
 /** Trailing delimiter that confirms a fraction (so dates like 1/2026 and URLs stay untouched). */
 const FRACTION = (frac: string) => new RegExp(`(?:^|[\\s(])(${frac.replace("/", "\\/")})([\\s.,;:!?)])$`);
 
@@ -113,8 +137,12 @@ function buildRules(): InputRule[] {
     rule(/\(tm\)$/i, "\u2122"),
 
     // Smart quotes: opening before closing; only the quote character is replaced.
+    // After a dash the quote closes when a matching opening quote is already open (`“Wait—”`),
+    // otherwise it opens (`—"hi"`).
+    rule(/(?:\u2013|\u2014)(")$/, "\u201C", 1, dashQuoteCloses("\u201C", "\u201D")),
     rule(new RegExp(`${OPENERS}(")$`), "\u201C", 1),
     rule(/"$/, "\u201D"),
+    rule(/(?:\u2013|\u2014)(')$/, "\u2018", 1, dashQuoteCloses("\u2018", "\u2019", true)),
     rule(new RegExp(`${OPENERS}(')$`), "\u2018", 1),
     rule(/'$/, "\u2019"),
 

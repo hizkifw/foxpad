@@ -94,6 +94,10 @@ describe("auto punctuation: replacements", () => {
     [`'hello'`, "‘hello’"],
     [`it's don't`, "it’s don’t"],
     [`—"hi"`, "—“hi”"],
+    [`"Wait—"`, "“Wait—”"],
+    [`'Wait—'`, "‘Wait—’"],
+    [`“Wait—"`, "“Wait—”"],
+    [`'it’s—'`, "‘it’s—’"],
     [`["x"] {'y'}`, "[“x”] {‘y’}"],
   ])("smart quotes: %s", async (input, expected) => {
     expect(await typed(input)).toBe(expected);
