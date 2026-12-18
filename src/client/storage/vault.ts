@@ -77,7 +77,7 @@ export interface VaultOptions {
   initDocFromMarkdown?: (ydoc: Y.Doc, markdown: string) => void | Promise<void>;
   /** Debounce for compacted state writes (default 500ms). */
   saveDelayMs?: number;
-  /** Minimum interval between catalog updatedAt bumps per doc (default 5000ms). */
+  /** Minimum interval between catalog updatedAt bumps per doc (default 60s). */
   metaBumpIntervalMs?: number;
   /** Multi-tab role (default "solo"). "leader"/"follower" need `tabs`. */
   role?: VaultRole;
@@ -156,7 +156,7 @@ export class Vault {
     private readonly opts: VaultOptions,
   ) {
     this.saveDelay = opts.saveDelayMs ?? 500;
-    this.bumpInterval = opts.metaBumpIntervalMs ?? 5000;
+    this.bumpInterval = opts.metaBumpIntervalMs ?? 60_000;
     this._role = opts.role ?? "solo";
     this.catalog = new Y.Doc({ guid: CATALOG_ID });
     this.docsMap = this.catalog.getMap("docs");

@@ -276,6 +276,9 @@ describe("sync: push / broadcast / pull", () => {
 
     const mid = await d.pull(120);
     expect(mid.updates.map((u) => u.seq)).toEqual(pushed.filter((p) => p.seq > 120).map((p) => p.seq));
+    for (const u of mid.updates) {
+      expect(u.docRows).toBe(u.docId === "catalog" ? 50 : 100);
+    }
     const none = await d.pull(150);
     expect(none.updates).toHaveLength(0);
     expect(none.headSeq).toBe(150);

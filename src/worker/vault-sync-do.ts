@@ -48,7 +48,9 @@ const RATE_REFILL_PER_SEC = 100;
 const DOC_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]*$/;
 const AUTH_HASH_KEY = "auth_hash";
-/** meta keys holding running storage totals (kept in step with `updates` inside the same transaction). */
+/** meta key holding running storage totals ("<bytes>:<rows>", kept in step with `updates` inside the same transaction). */
+const USAGE_KEY = "usage";
+/** Legacy split usage keys (still read on existing vaults for backwards compatibility). */
 const USAGE_BYTES_KEY = "usage_bytes";
 const USAGE_ROWS_KEY = "usage_rows";
 /**
@@ -82,6 +84,10 @@ export class VaultSyncDO extends DurableObject<Env> {
   private sql: SqlStorage;
   /** In-memory only; resets on hibernation, which is acceptable for coarse rate limiting. */
   private rate = new WeakMap<WebSocket, RateState>();
+  /** In-memory caches populated lazily and kept in step with writes; reset cleanly on hibernation. */
+  private authHash: string | null = null;
+  private cachedHeadSeq: number | null = null;
+  private docRowCounts = new Map<string, number>();
   private usage: { bytes: number; rows: number };
   private readonly quotaBytes: number;
   private readonly quotaRows: number;
@@ -160,6 +166,7 @@ export class VaultSyncDO extends DurableObject<Env> {
       if (!att.authed) {
         this.send(ws, { t: "auth_err", reason: "frame too large" });
         this.closeSocket(ws, CLOSE_AUTH_FAILED, "unauthorized");
+        await this.maybeCancelAuthAlarm(ws);
       } else {
         this.send(ws, { t: "error", message: "frame too large" });
       }
@@ -168,6 +175,7 @@ export class VaultSyncDO extends DurableObject<Env> {
     if (!this.takeToken(ws)) {
       this.send(ws, { t: "error", message: "rate limited" });
       this.closeSocket(ws, CLOSE_RATE_LIMITED, "rate limited");
+      if (!att.authed) await this.maybeCancelAuthAlarm(ws);
       return;
     }
 
@@ -178,6 +186,7 @@ export class VaultSyncDO extends DurableObject<Env> {
       if (!att.authed) {
         this.send(ws, { t: "auth_err", reason: "malformed frame" });
         this.closeSocket(ws, CLOSE_AUTH_FAILED, "unauthorized");
+        await this.maybeCancelAuthAlarm(ws);
       } else {
         this.send(ws, { t: "error", message: "malformed JSON" });
       }
@@ -201,6 +210,7 @@ export class VaultSyncDO extends DurableObject<Env> {
     if (!att.authed) {
       this.send(ws, { t: "auth_err", reason: "not authenticated" });
       this.closeSocket(ws, CLOSE_AUTH_FAILED, "unauthorized");
+      await this.maybeCancelAuthAlarm(ws);
       return;
     }
 
@@ -230,11 +240,15 @@ export class VaultSyncDO extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    const wasUnauthed = !this.attachment(ws).authed;
     this.closeSocket(ws, code === 1005 || code === 1006 ? 1000 : code, reason);
+    if (wasUnauthed) await this.maybeCancelAuthAlarm(ws);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
+    const wasUnauthed = !this.attachment(ws).authed;
     this.closeSocket(ws, 1011, "error");
+    if (wasUnauthed) await this.maybeCancelAuthAlarm(ws);
   }
 
   /* ---------------- handlers ---------------- */
@@ -251,35 +265,49 @@ export class VaultSyncDO extends DurableObject<Env> {
         ...(appBuild ? { appBuild } : {}),
       });
       this.closeSocket(ws, CLOSE_UPDATE_REQUIRED, "update required");
+      await this.maybeCancelAuthAlarm(ws);
       return;
     }
     const token = msg.authToken;
     if (typeof token !== "string" || token.length < 16 || token.length > 512) {
       this.send(ws, { t: "auth_err", reason: "invalid token" });
       this.closeSocket(ws, CLOSE_AUTH_FAILED, "unauthorized");
+      await this.maybeCancelAuthAlarm(ws);
       return;
     }
-    const hash = await sha256Hex(token);
-    // Synchronous from here on: first-auth-wins is race-free within the DO.
-    this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)`, AUTH_HASH_KEY, hash);
-    const stored = this.sql
-      .exec<{ value: string }>(`SELECT value FROM meta WHERE key = ?`, AUTH_HASH_KEY)
-      .one().value;
+    const [hash, appBuild] = await Promise.all([sha256Hex(token), getAppBuild(this.env)]);
+    // Synchronous from here through sending auth_ok: first-auth-wins is race-free within the DO,
+    // and no broadcast can arrive on this socket before auth_ok.
+    let stored = this.authHash;
+    if (stored === null) {
+      const existing = this.sql
+        .exec<{ value: string }>(`SELECT value FROM meta WHERE key = ?`, AUTH_HASH_KEY)
+        .toArray()[0];
+      if (existing) {
+        stored = existing.value;
+      } else {
+        this.sql.exec(`INSERT INTO meta (key, value) VALUES (?, ?)`, AUTH_HASH_KEY, hash);
+        stored = hash;
+      }
+      this.authHash = stored;
+    }
     if (!timingSafeEqualStr(stored, hash)) {
       this.send(ws, { t: "auth_err", reason: "invalid token" });
       this.closeSocket(ws, CLOSE_AUTH_FAILED, "unauthorized");
+      await this.maybeCancelAuthAlarm(ws);
       return;
     }
-    if (!att.authed) {
+    const wasAuthed = att.authed;
+    if (!wasAuthed) {
       if (this.liveSockets().authed.length >= MAX_AUTHED_SOCKETS) {
         this.send(ws, { t: "auth_err", reason: "too many connections" });
         this.closeSocket(ws, CLOSE_TOO_MANY, "too many connections");
+        await this.maybeCancelAuthAlarm(ws);
         return;
       }
       att.authed = true;
       ws.serializeAttachment(att);
     }
-    const appBuild = await getAppBuild(this.env);
     this.send(ws, {
       t: "auth_ok",
       headSeq: this.headSeq(),
@@ -287,6 +315,7 @@ export class VaultSyncDO extends DurableObject<Env> {
       minProtocolVersion: minProto,
       ...(appBuild ? { appBuild } : {}),
     });
+    if (!wasAuthed) await this.maybeCancelAuthAlarm();
   }
 
   private handlePull(ws: WebSocket, msg: Extract<ClientMsg, { t: "pull" }>) {
@@ -295,13 +324,21 @@ export class VaultSyncDO extends DurableObject<Env> {
       this.send(ws, { t: "error", message: "invalid afterSeq" });
       return;
     }
+    const head = this.headSeq();
+    if (afterSeq >= head) {
+      this.send(ws, { t: "pull_done", headSeq: head });
+      return;
+    }
     // Everything below is synchronous, so the snapshot of the table is consistent and no
-    // push/compact can interleave.
-    const docRows = new Map<string, number>();
-    for (const r of this.sql.exec<{ doc_id: string; n: number }>(
-      `SELECT doc_id, COUNT(*) AS n FROM updates GROUP BY doc_id`,
-    )) {
-      docRows.set(r.doc_id, r.n);
+    // push/compact can interleave. Only do a full GROUP BY scan on a full pull (afterSeq === 0);
+    // incremental pulls look up docRows lazily (cached in memory) only for the docs actually returned.
+    if (afterSeq === 0) {
+      this.docRowCounts.clear();
+      for (const r of this.sql.exec<{ doc_id: string; n: number }>(
+        `SELECT doc_id, COUNT(*) AS n FROM updates GROUP BY doc_id`,
+      )) {
+        this.docRowCounts.set(r.doc_id, r.n);
+      }
     }
     let cursor = afterSeq;
     for (;;) {
@@ -319,13 +356,13 @@ export class VaultSyncDO extends DurableObject<Env> {
           docId: r.doc_id,
           payload: toBase64Url(new Uint8Array(r.payload)),
           isSnapshot: r.is_snapshot === 1,
-          docRows: docRows.get(r.doc_id) ?? 0,
+          docRows: this.getDocRows(r.doc_id),
         });
         cursor = r.seq;
       }
       if (rows.length < PULL_BATCH_ROWS) break;
     }
-    this.send(ws, { t: "pull_done", headSeq: this.headSeq() });
+    this.send(ws, { t: "pull_done", headSeq: head });
   }
 
   private handlePush(ws: WebSocket, msg: Extract<ClientMsg, { t: "push" }>) {
@@ -360,7 +397,10 @@ export class VaultSyncDO extends DurableObject<Env> {
       this.saveUsage({ bytes: this.usage.bytes + size, rows: this.usage.rows + 1 });
       return s;
     });
-    const docRows = this.countDocRows(docId);
+    this.cachedHeadSeq = seq;
+    const prevDocRows = this.docRowCounts.get(docId);
+    const docRows = prevDocRows !== undefined ? prevDocRows + 1 : this.getDocRows(docId);
+    this.docRowCounts.set(docId, docRows);
     this.send(ws, { t: "ack", clientMsgId, seq, docRows });
 
     const frame = JSON.stringify({
@@ -430,7 +470,7 @@ export class VaultSyncDO extends DurableObject<Env> {
         Date.now(),
       );
       this.saveUsage(next);
-      return effective;
+      return { effective, removedRows: removed.n };
     });
     if (result === null) {
       this.send(ws, { t: "error", message: "nothing to compact at or below upToSeq for docId" });
@@ -440,7 +480,11 @@ export class VaultSyncDO extends DurableObject<Env> {
       this.send(ws, { t: "error", message: QUOTA_EXCEEDED });
       return;
     }
-    this.send(ws, { t: "compacted", docId, upToSeq: result, docRows: this.countDocRows(docId) });
+    const prevDocRows = this.docRowCounts.get(docId);
+    const docRows =
+      prevDocRows !== undefined ? Math.max(1, prevDocRows - result.removedRows + 1) : this.getDocRows(docId);
+    this.docRowCounts.set(docId, docRows);
+    this.send(ws, { t: "compacted", docId, upToSeq: result.effective, docRows });
   }
 
   /** Deletes every row of a purged doc and gives its storage back to the quota. */
@@ -471,21 +515,39 @@ export class VaultSyncDO extends DurableObject<Env> {
       this.saveUsage({ bytes: this.usage.bytes - removed.b, rows: this.usage.rows - removed.n });
       return removed.n;
     });
+    this.docRowCounts.set(docId, 0);
     this.send(ws, { t: "purged", docId, removedRows });
   }
 
   /* ---------------- helpers ---------------- */
 
+  /** Cancels the auth timeout alarm once no unauthenticated sockets remain (avoids spurious DO wakeups). */
+  private async maybeCancelAuthAlarm(closing?: WebSocket): Promise<void> {
+    for (const s of this.ctx.getWebSockets()) {
+      if (s === closing || s.readyState !== WebSocket.OPEN) continue;
+      if (!this.attachment(s).authed) return;
+    }
+    await this.ctx.storage.deleteAlarm();
+  }
+
   /** Running storage totals; initialised once from the table for vaults created before tracking existed. */
   private loadUsage(): { bytes: number; rows: number } {
     const rows = this.sql
       .exec<{ key: string; value: string }>(
-        `SELECT key, value FROM meta WHERE key IN (?, ?)`,
+        `SELECT key, value FROM meta WHERE key IN (?, ?, ?)`,
+        USAGE_KEY,
         USAGE_BYTES_KEY,
         USAGE_ROWS_KEY,
       )
       .toArray();
     const get = (k: string) => rows.find((r) => r.key === k)?.value;
+    const packed = get(USAGE_KEY);
+    if (packed !== undefined) {
+      const [bStr, nStr] = packed.split(":");
+      const b = Number(bStr);
+      const n = Number(nStr);
+      if (Number.isFinite(b) && Number.isFinite(n)) return { bytes: b, rows: n };
+    }
     const b = get(USAGE_BYTES_KEY);
     const n = get(USAGE_ROWS_KEY);
     if (b !== undefined && n !== undefined) return { bytes: Number(b), rows: Number(n) };
@@ -499,11 +561,9 @@ export class VaultSyncDO extends DurableObject<Env> {
 
   private saveUsage(usage: { bytes: number; rows: number }): void {
     this.sql.exec(
-      `INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?), (?, ?)`,
-      USAGE_BYTES_KEY,
-      String(usage.bytes),
-      USAGE_ROWS_KEY,
-      String(usage.rows),
+      `INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      USAGE_KEY,
+      `${usage.bytes}:${usage.rows}`,
     );
     this.usage = usage;
   }
@@ -520,9 +580,19 @@ export class VaultSyncDO extends DurableObject<Env> {
   }
 
   private headSeq(): number {
+    if (this.cachedHeadSeq !== null) return this.cachedHeadSeq;
     const max = this.sql.exec<{ s: number | null }>(`SELECT MAX(seq) AS s FROM updates`).one().s ?? 0;
     const floor = this.sql.exec<{ value: string }>(`SELECT value FROM meta WHERE key = ?`, SEQ_FLOOR_KEY).toArray()[0];
-    return Math.max(max, floor ? Number(floor.value) : 0);
+    this.cachedHeadSeq = Math.max(max, floor ? Number(floor.value) : 0);
+    return this.cachedHeadSeq;
+  }
+
+  private getDocRows(docId: string): number {
+    const cached = this.docRowCounts.get(docId);
+    if (cached !== undefined) return cached;
+    const n = this.countDocRows(docId);
+    this.docRowCounts.set(docId, n);
+    return n;
   }
 
   private countDocRows(docId: string): number {

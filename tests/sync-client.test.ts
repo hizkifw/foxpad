@@ -47,13 +47,20 @@ async function waitFor(cond: () => boolean | Promise<boolean>, timeout = 15_000,
   }
 }
 
-function makeClient(vault: Vault, keys: VaultKeys): SyncClient {
+function makeClient(
+  vault: Vault,
+  keys: VaultKeys,
+  extra: Partial<ConstructorParameters<typeof SyncClient>[0]> = {},
+): SyncClient {
   return new SyncClient({
     vault,
     keys,
     url: wsUrl(base, syncPath(keys.vaultId)),
+    flushDebounceMs: 15,
+    flushMaxWaitMs: 50,
     backoffBaseMs: 50,
     backoffMaxMs: 500,
+    ...extra,
   });
 }
 
@@ -585,5 +592,91 @@ describe("SyncClient", () => {
     await new Promise((r) => setTimeout(r, 150));
     expect(outdatedSeen.length).toBe(countAfterReject); // no tight reconnect loop after update_required
     clientOld.stop();
+  });
+
+  it("coalesces rapid edits within flushDebounceMs into a single relay row and supports flushNow()", async () => {
+    const key = generateVaultKey();
+    const a = await device(key);
+    const debounced = makeClient(a.vault, a.keys, { flushDebounceMs: 300, flushMaxWaitMs: 2_000 });
+    live.push({ ...a, client: debounced });
+    debounced.start();
+    await settled({ ...a, client: debounced });
+
+    const id = await a.vault.createDoc({ title: "Burst" });
+    await settled({ ...a, client: debounced });
+    const rowsBefore = (await rawPullAll(a.keys)).filter((u) => u.docId === id).length;
+
+    // 10 rapid edits spaced 30ms apart (< 300ms debounce): should all merge into 1 push.
+    const ydoc = await a.vault.openDoc(id);
+    for (let i = 0; i < 10; i++) {
+      appendParagraph(ydoc, `word ${i}`);
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    // Still inside the debounce window: nothing pushed yet.
+    expect((await rawPullAll(a.keys)).filter((u) => u.docId === id).length).toBe(rowsBefore);
+
+    await settled({ ...a, client: debounced });
+    const rowsAfter = (await rawPullAll(a.keys)).filter((u) => u.docId === id).length;
+    expect(rowsAfter).toBe(rowsBefore + 1);
+
+    // flushNow() pushes immediately without waiting for the long debounce.
+    const slow = makeClient(a.vault, a.keys, { flushDebounceMs: 10_000, flushMaxWaitMs: 20_000 });
+    debounced.stop();
+    live.push({ ...a, client: slow });
+    slow.start();
+    await settled({ ...a, client: slow });
+    appendParagraph(ydoc, "urgent");
+    await a.vault.outboxIdle();
+    slow.flushNow();
+    await waitFor(() => outboxEmpty(a), 2_000, "flushNow pushed immediately");
+    expect((await rawPullAll(a.keys)).filter((u) => u.docId === id).length).toBe(rowsAfter + 1);
+  });
+
+  it("flushes continuous typing once flushMaxWaitMs elapses", async () => {
+    const key = generateVaultKey();
+    const a = await device(key);
+    const c = makeClient(a.vault, a.keys, { flushDebounceMs: 250, flushMaxWaitMs: 400 });
+    live.push({ ...a, client: c });
+    c.start();
+    await settled({ ...a, client: c });
+
+    const id = await a.vault.createDoc({ title: "Continuous" });
+    await settled({ ...a, client: c });
+    const ydoc = await a.vault.openDoc(id);
+
+    // Keep editing every 100ms (< 250ms debounce) for 600ms (> 400ms maxWait): at least one flush happens mid-stream.
+    const startRows = (await rawPullAll(a.keys)).filter((u) => u.docId === id).length;
+    let flushedMidStream = false;
+    for (let i = 0; i < 6; i++) {
+      appendParagraph(ydoc, `tick ${i}`);
+      await new Promise((r) => setTimeout(r, 100));
+      if (!flushedMidStream && (await rawPullAll(a.keys)).filter((u) => u.docId === id).length > startRows) {
+        flushedMidStream = true;
+      }
+    }
+    expect(flushedMidStream).toBe(true);
+    await settled({ ...a, client: c });
+  });
+
+  it("skips empty pull on reconnect when already at headSeq and still receives live updates", async () => {
+    const key = generateVaultKey();
+    const a = await device(key);
+    const b = await device(key);
+    const id = await a.vault.createDoc({ title: "CaughtUp" });
+    await write(a, id, "initial");
+    a.client.start();
+    b.client.start();
+    await settled(a);
+    await settled(b);
+    await waitFor(async () => (await b.vault.getDocText(id)) === "initial", 5000, "B caught up");
+
+    // Reconnect B while headSeq === B's lastSeenSeq (no new changes while disconnected).
+    b.client.stop();
+    b.client.start();
+    await settled(b);
+
+    // Subsequent live edit from A must still arrive on B in live phase.
+    await write(a, id, "after reconnect");
+    await waitFor(async () => (await b.vault.getDocText(id)) === "initial\nafter reconnect", 5000, "B got live update");
   });
 });

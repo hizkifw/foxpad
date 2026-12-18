@@ -61,11 +61,15 @@ export interface SyncClientOptions {
   keys: VaultKeys;
   /** ws(s)://host/api/sync/:vaultId */
   url: string;
-  /** Interval between keep-alive pings (default 25s). */
+  /** Interval between keep-alive pings (default 45s). */
   pingIntervalMs?: number;
-  /** Socket is considered dead if nothing was received for this long (default 60s). */
+  /** Socket is considered dead if a ping goes unanswered for this long (default 30s). */
   deadAfterMs?: number;
-  /** Reconnect backoff base / cap (default 500ms / 30s). */
+  /** Trailing debounce before pushing local edits, so typing coalesces into one push (default 2s). */
+  flushDebounceMs?: number;
+  /** Max wait before flushing during continuous typing (default 10s). */
+  flushMaxWaitMs?: number;
+  /** Reconnect backoff base / cap (default 1s / 60s). */
   backoffBaseMs?: number;
   backoffMaxMs?: number;
   /** Backoff after an auth failure (default 60s doubling up to 15min). */
@@ -91,7 +95,8 @@ const RATE_BURST = 300;
 const RATE_PER_SEC = 60;
 const CONNECT_TIMEOUT_MS = 20_000;
 const MAX_APPLY_ATTEMPTS = 3;
-const FLUSH_DEBOUNCE_MS = 15;
+const DEFAULT_FLUSH_DEBOUNCE_MS = 2_000;
+const DEFAULT_FLUSH_MAX_WAIT_MS = 10_000;
 const PING_FRAME = '{"t":"ping"}';
 const CLOSE_AUTH_FAILED = 4001;
 const DELETE_RETRY_BASE_MS = 2000;
@@ -113,6 +118,8 @@ interface Session {
   createdAt: number;
   lastRecvAt: number;
   lastPingAt: number;
+  /** Timestamp of the oldest unanswered keep-alive ping, or null once any frame arrives. */
+  awaitingPongSince: number | null;
   /** auth_ok.headSeq */
   authHead: number;
   afterSeq: number;
@@ -136,6 +143,8 @@ interface Session {
   flushing: boolean;
   flushAgain: boolean;
   flushTimer: ReturnType<typeof setTimeout> | null;
+  /** Timestamp of the first edit in the current debounce window (for max-wait capping). */
+  flushFirstAt: number | null;
   unsent: boolean;
   compacting: Set<string>;
   /** Order in which compacts were sent; server `error` frames for compact carry no id, so match FIFO. */
@@ -161,6 +170,8 @@ export class SyncClient {
   private readonly url: string;
   private readonly pingIntervalMs: number;
   private readonly deadAfterMs: number;
+  private readonly flushDebounceMs: number;
+  private readonly flushMaxWaitMs: number;
   private readonly backoffBase: number;
   private readonly backoffMax: number;
   private readonly authBackoffBase: number;
@@ -202,10 +213,12 @@ export class SyncClient {
     this.vault = opts.vault;
     this.keys = opts.keys;
     this.url = opts.url;
-    this.pingIntervalMs = opts.pingIntervalMs ?? 25_000;
-    this.deadAfterMs = opts.deadAfterMs ?? 60_000;
-    this.backoffBase = opts.backoffBaseMs ?? 500;
-    this.backoffMax = opts.backoffMaxMs ?? 30_000;
+    this.pingIntervalMs = opts.pingIntervalMs ?? 45_000;
+    this.deadAfterMs = opts.deadAfterMs ?? 30_000;
+    this.flushDebounceMs = opts.flushDebounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS;
+    this.flushMaxWaitMs = Math.max(this.flushDebounceMs, opts.flushMaxWaitMs ?? DEFAULT_FLUSH_MAX_WAIT_MS);
+    this.backoffBase = opts.backoffBaseMs ?? 1_000;
+    this.backoffMax = opts.backoffMaxMs ?? 60_000;
     this.authBackoffBase = opts.authBackoffBaseMs ?? 60_000;
     this.authBackoffMax = opts.authBackoffMaxMs ?? 15 * 60_000;
     this.protocolVersion = opts.protocolVersion ?? PROTOCOL_VERSION;
@@ -244,9 +257,10 @@ export class SyncClient {
     if (hasWindow()) {
       window.addEventListener("online", this.onOnline);
       window.addEventListener("offline", this.onOffline);
+      window.addEventListener("pagehide", this.onPageHide);
     }
     if (hasDocument()) document.addEventListener("visibilitychange", this.onVisibility);
-    this.watchdog = setInterval(() => this.tick(), Math.min(5000, this.pingIntervalMs));
+    this.watchdog = setInterval(() => this.tick(), Math.min(10_000, this.pingIntervalMs, this.deadAfterMs));
     this.updateStatus();
     void this.connect();
   }
@@ -264,6 +278,7 @@ export class SyncClient {
     if (hasWindow()) {
       window.removeEventListener("online", this.onOnline);
       window.removeEventListener("offline", this.onOffline);
+      window.removeEventListener("pagehide", this.onPageHide);
     }
     if (hasDocument()) document.removeEventListener("visibilitychange", this.onVisibility);
     if (this.watchdog) clearInterval(this.watchdog);
@@ -329,17 +344,39 @@ export class SyncClient {
     this.updateStatus();
   };
 
-  private readonly onVisibility = () => {
-    if (!this.running || !hasDocument() || document.visibilityState !== "visible") return;
+  /** Immediately pushes any debounced local edits if currently connected in live mode. */
+  flushNow(): void {
     const s = this.session;
+    if (s && !s.dead && s.phase === "live" && s.fullPushDone && (this.localDirty || s.flushTimer !== null)) {
+      this.triggerImmediateFlush(s);
+    }
+  }
+
+  private readonly onPageHide = () => {
+    if (!this.running) return;
+    this.flushNow();
+  };
+
+  private readonly onVisibility = () => {
+    if (!this.running || !hasDocument()) return;
+    const s = this.session;
+    if (document.visibilityState === "hidden") {
+      this.flushNow();
+      return;
+    }
+    if (document.visibilityState !== "visible") return;
     if (!s) {
       if (this.authFailed || this.applyStuck || this.updateRequired) return;
       this.clearReconnect();
       void this.connect();
     } else if (s.ws.readyState === WebSocket.OPEN) {
-      // Probe liveness after a possibly long background suspension.
-      s.lastPingAt = Date.now();
-      this.rawSend(s, PING_FRAME);
+      // Probe liveness after a possibly long background suspension (skip if we heard from the server recently).
+      const now = Date.now();
+      if (now - s.lastRecvAt >= this.pingIntervalMs) {
+        s.lastPingAt = now;
+        if (s.awaitingPongSince === null) s.awaitingPongSince = now;
+        this.rawSend(s, PING_FRAME);
+      }
     }
   };
 
@@ -416,6 +453,7 @@ export class SyncClient {
       createdAt: now,
       lastRecvAt: now,
       lastPingAt: now,
+      awaitingPongSince: null,
       authHead: 0,
       afterSeq,
       fullPushDone: syncedOnce,
@@ -433,6 +471,7 @@ export class SyncClient {
       flushing: false,
       flushAgain: false,
       flushTimer: null,
+      flushFirstAt: null,
       unsent: false,
       compacting: new Set(),
       compactOrder: [],
@@ -486,6 +525,7 @@ export class SyncClient {
     s.dead = true;
     if (s.flushTimer) clearTimeout(s.flushTimer);
     s.flushTimer = null;
+    s.flushFirstAt = null;
     if (s.deleteRetryTimer) clearTimeout(s.deleteRetryTimer);
     s.deleteRetryTimer = null;
     for (const f of s.inflight.values()) f.settle(false);
@@ -507,13 +547,16 @@ export class SyncClient {
       return;
     }
     if (s.ws.readyState !== WebSocket.OPEN) return;
-    if (now - s.lastRecvAt > this.deadAfterMs) {
-      console.warn("[foxpad/sync] no data from server; reconnecting");
+    // Only treat the socket as dead if an actual ping went unanswered: background tab timer throttling
+    // (e.g. Chrome's 60s intensive throttling) delays tick() without the WebSocket itself being dead.
+    if (s.awaitingPongSince !== null && now - s.awaitingPongSince > this.deadAfterMs) {
+      console.warn("[foxpad/sync] ping timed out; reconnecting");
       this.dropSession(s, "dead socket");
       return;
     }
     if (now - s.lastPingAt >= this.pingIntervalMs) {
       s.lastPingAt = now;
+      if (s.awaitingPongSince === null) s.awaitingPongSince = now;
       this.rawSend(s, PING_FRAME); // exact frame → answered by the runtime's auto-response
     }
   }
@@ -603,6 +646,7 @@ export class SyncClient {
   private onMessage(s: Session, data: unknown): void {
     if (s.dead) return;
     s.lastRecvAt = Date.now();
+    s.awaitingPongSince = null;
     if (typeof data !== "string") return;
     let msg: ServerMsg;
     try {
@@ -642,8 +686,14 @@ export class SyncClient {
         });
         // Before the pull, so the relay doesn't stream rows it's about to delete.
         for (const docId of s.pendingPurges) this.sendPurge(s, docId);
-        this.send(s, { t: "pull", afterSeq: s.afterSeq });
         this.updateStatus();
+        // If already caught up and no purges are pending, skip the empty pull round-trip: the DO marks this
+        // socket authenticated synchronously with sending auth_ok, so any newer writes are broadcast live.
+        if (s.pendingPurges.length === 0 && msg.headSeq === s.afterSeq) {
+          await this.handlePullDone(s, msg.headSeq);
+          return;
+        }
+        this.send(s, { t: "pull", afterSeq: s.afterSeq });
         return;
       case "auth_err":
         if (msg.code === "update_required") {
@@ -962,18 +1012,53 @@ export class SyncClient {
     const s = this.session;
     this.localDirty = true;
     this.updateStatus();
-    if (s && s.phase === "live" && s.fullPushDone) this.scheduleFlush(s, FLUSH_DEBOUNCE_MS);
+    if (s && s.phase === "live" && s.fullPushDone) this.scheduleDebouncedFlush(s);
+  }
+
+  private scheduleDebouncedFlush(s: Session): void {
+    if (s.dead) return;
+    const now = Date.now();
+    if (s.flushFirstAt === null) s.flushFirstAt = now;
+    const maxRemaining = Math.max(0, this.flushMaxWaitMs - (now - s.flushFirstAt));
+    const delay = Math.min(this.flushDebounceMs, maxRemaining);
+    if (s.flushTimer) clearTimeout(s.flushTimer);
+    s.flushTimer = setTimeout(() => {
+      s.flushTimer = null;
+      s.flushFirstAt = null;
+      void this.flush(s).catch((e) => {
+        logError(e);
+        this.dropSession(s, "flush failed");
+      });
+    }, delay);
   }
 
   private scheduleFlush(s: Session, delay: number): void {
     if (s.dead || s.flushTimer) return;
     s.flushTimer = setTimeout(() => {
       s.flushTimer = null;
+      s.flushFirstAt = null;
       void this.flush(s).catch((e) => {
         logError(e);
         this.dropSession(s, "flush failed");
       });
     }, delay);
+  }
+
+  private triggerImmediateFlush(s: Session): void {
+    if (s.dead) return;
+    if (s.flushTimer) {
+      clearTimeout(s.flushTimer);
+      s.flushTimer = null;
+    }
+    s.flushFirstAt = null;
+    if (s.flushing) {
+      s.flushAgain = true;
+      return;
+    }
+    void this.flush(s).catch((e) => {
+      logError(e);
+      this.dropSession(s, "flush failed");
+    });
   }
 
   private async flush(s: Session): Promise<void> {
@@ -986,9 +1071,16 @@ export class SyncClient {
     try {
       do {
         s.flushAgain = false;
-        if (this.session === s) this.localDirty = false;
         await this.vault.outboxIdle();
         if (s.dead) return;
+        // Every edit whose onLocalUpdate fired before listOutbox() is already in IDB; clear dirty & any
+        // pending timer that only covered those edits so new edits during push get a fresh debounce window.
+        if (this.session === s) this.localDirty = false;
+        if (s.flushTimer) {
+          clearTimeout(s.flushTimer);
+          s.flushTimer = null;
+        }
+        s.flushFirstAt = null;
         const recs = (await this.vault.db.listOutbox()).filter(
           (r) => !s.sentIds.has(r.id) && !s.failedIds.has(r.id) && !s.ackedIds.has(r.id),
         );
@@ -1026,7 +1118,6 @@ export class SyncClient {
     }
     for (const id of ids) s.sentIds.delete(id);
     this.updateStatus();
-    if (!s.dead) this.scheduleFlush(s, 0);
   }
 
   /* ---------------- compaction ---------------- */
