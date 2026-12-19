@@ -1268,6 +1268,7 @@ async function boot(
     openPublish: (id) => void Promise.all([loadSettings(), getKeys()]).then(([m]) => m.openPublishDialog(shell, id), onLoadError),
     openPalette: () => openPalette(),
     print() {
+      if (!current) return;
       commitTitleNow();
       window.print();
     },
@@ -1308,7 +1309,7 @@ async function boot(
         registerCommand({ id: "import", title: "Import Markdown…", keywords: "open upload md files", run: () => shell.importMarkdown() });
         registerCommand({ id: "export", title: "Export as .md", keywords: "download markdown save current", when: hasDoc, run: () => shell.exportDoc(current!.id) });
         registerCommand({ id: "export-all", title: "Export all (.zip)…", keywords: "backup download documents", run: () => shell.openSettings() });
-        registerCommand({ id: "print", title: "Print / Save PDF", keywords: "pdf", run: () => shell.print() });
+        registerCommand({ id: "print", title: "Print / Save PDF", keywords: "pdf", shortcut: `${MOD}P`, when: hasDoc, run: () => shell.print() });
         registerCommand({ id: "publish", title: "Publish…", keywords: "share publish link current", when: hasDoc, run: () => shell.openPublish(current!.id) });
         registerCommand({ id: "new-sub", title: "New sub-note", keywords: "child nested create add inside", when: hasDoc, run: () => shell.newDoc(current!.id) });
         registerCommand({ id: "move", title: "Move document…", keywords: "nest parent folder tree hierarchy organize", when: hasDoc, run: () => shell.openMoveDialog(current!.id) });
@@ -1373,10 +1374,13 @@ async function boot(
       if (!mod || e.altKey) return;
       const key = e.key.toLowerCase();
       const inEditor = !!(e.target as Element | null)?.closest?.(".ProseMirror");
-      if ((key === "k" && e.shiftKey) || (key === "p" && !e.shiftKey) || (key === "k" && !inEditor)) {
+      if ((key === "k" && e.shiftKey) || (key === "p" && e.shiftKey) || (key === "k" && !inEditor)) {
         e.preventDefault();
         e.stopPropagation();
         openPalette();
+      } else if (key === "p" && !e.shiftKey) {
+        // Let the browser's native print dialog handle Mod+P; flush any pending title edit first.
+        commitTitleNow();
       } else if (e.key === "\\" || e.code === "Backslash") {
         e.preventDefault();
         toggleSidebar();
@@ -1389,6 +1393,7 @@ async function boot(
     },
     true,
   );
+  window.addEventListener("beforeprint", commitTitleNow);
 
   /* ---------- device link ---------- */
   // Same confirmation flow as Settings → Sync → Scan QR code / Paste link (settings.ts linkDevice).

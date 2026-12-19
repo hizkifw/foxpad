@@ -26,7 +26,8 @@ export const WELCOME_MD = `Write in **Markdown** without the clutter. Everything
 | --- | --- |
 | ${MOD}B / ${MOD}I | Bold / italic |
 | ${MOD}K | Insert link |
-| ${MOD}P or ${MOD}${SHIFT}K | Command palette |
+| ${MOD}${SHIFT}P or ${MOD}${SHIFT}K | Command palette |
+| ${MOD}P | Print / Save PDF |
 | ${MOD}\\ | Toggle sidebar |
 
 > Type \`# \`, \`- \`, \`1. \`, \`[ ] \`, or \`\`\`\` \`\`\` \`\`\`\` at the start of a line to format as you go.
